@@ -9,6 +9,7 @@ const execFileAsync = promisify(execFile);
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { AntigravityDiscovery, fetchAntigravityQuota } from './antigravity-quota.mjs';
 
 const require = createRequire(import.meta.url);
 let DatabaseSync = null;
@@ -772,6 +773,8 @@ function flushPendingWrites(now = Date.now()) {
 function dispatchRuntimeWrite(baseDir, data) {
   if (data.type === 'quota') {
     return writeJsonWithRetry(path.join(baseDir, 'runtime-quota.json'), data);
+  } else if (data.type === 'antigravity_quota') {
+    return writeJsonWithRetry(path.join(baseDir, 'runtime-antigravity-quota.json'), data);
   } else if (data.type === 'balance') {
     return writeJsonWithRetry(path.join(baseDir, 'runtime-balance.json'), data);
   } else {
@@ -1469,6 +1472,11 @@ class AgentMonitor {
     this.lastQuotaAt = 0;
     this.quotaBusy = false;
     this.lastFlagMtime = 0;
+    this.lastAgQuotaAt = 0;
+    this.agQuotaBusy = false;
+    this.lastAgFlagMtime = 0;
+    this.lastLiveAgQuotaAt = 0;
+    this.agDiscovery = options.antigravityDiscovery || new AntigravityDiscovery();
     this.parentPid = options.parentPid || null;
     const rawStall = options.stallSeconds != null ? Number(options.stallSeconds) : 45;
     this.stallEnabled = Number.isFinite(rawStall) && rawStall > 0;
@@ -1504,6 +1512,7 @@ class AgentMonitor {
     this.paths = {
       appDir,
       refreshFlag: path.join(appDir, 'refresh-quota.flag'),
+      refreshAntigravityQuotaFlag: path.join(appDir, 'refresh-antigravity-quota.flag'),
       refreshBalanceFlag: path.join(appDir, 'refresh-balance.flag'),
       balanceFile: path.join(appDir, 'runtime-balance.json'),
       antigravity: path.join(home, '.gemini', 'antigravity', 'brain'),
@@ -1782,6 +1791,7 @@ class AgentMonitor {
     this.stopped = false;
     this.scan();
     this.pollQuota(true);
+    this.pollAntigravityQuota(true);
     this.pollBalance(true);
     if (this.parentPid) {
       this.startParentWatchdog(this.parentPid);
@@ -1791,6 +1801,7 @@ class AgentMonitor {
       flushPendingWrites(Date.now());
       this.scan();
       this.checkQuotaTrigger();
+      this.checkAntigravityQuotaTrigger();
       this.checkBalanceTrigger();
     }, SCAN_MS);
   }
@@ -2408,6 +2419,54 @@ class AgentMonitor {
     } catch {}
   }
 
+  checkAntigravityQuotaTrigger() {
+    const now = Date.now();
+    let force = false;
+    try {
+      if (fs.existsSync(this.paths.refreshAntigravityQuotaFlag)) {
+        const st = fs.statSync(this.paths.refreshAntigravityQuotaFlag);
+        if (st.mtimeMs > this.lastAgFlagMtime) {
+          this.lastAgFlagMtime = st.mtimeMs;
+          force = true;
+        }
+        try { fs.unlinkSync(this.paths.refreshAntigravityQuotaFlag); } catch {}
+      }
+    } catch {}
+
+    if (force || now - this.lastAgQuotaAt >= QUOTA_POLL_MS) {
+      this.pollAntigravityQuota(force);
+    }
+  }
+
+  async pollAntigravityQuota(force = false) {
+    if (this.agQuotaBusy) return;
+    this.agQuotaBusy = true;
+    this.lastAgQuotaAt = Date.now();
+    try {
+      if (force && this.agDiscovery && !this.agDiscovery.serverInfo) {
+        this.agDiscovery.invalidate();
+      }
+      const res = await fetchAntigravityQuota({ discovery: this.agDiscovery });
+      if (res && res.ok) {
+        this.lastLiveAgQuotaAt = res.observedAt;
+      }
+      this.onChange({ type: 'antigravity_quota', ...res });
+    } catch (err) {
+      this.onChange({
+        type: 'antigravity_quota',
+        ok: false,
+        provider: 'antigravity',
+        source: 'unavailable',
+        observedAt: Date.now(),
+        error: err?.message || 'Antigravity 配额查询失败',
+        pools: [],
+        windows: []
+      });
+    } finally {
+      this.agQuotaBusy = false;
+    }
+  }
+
   readTailLines(filePath, maxBytes = 131072) {
     let fd = null;
     try {
@@ -2597,6 +2656,9 @@ class AgentMonitor {
       });
       if (isNewKey && ((best?.source === 'Codex' && best?.state === 'success') || (prevSource === 'Codex' && !best))) {
         this.pollQuota(false);
+      }
+      if (isNewKey && ((best?.source === 'Antigravity' && best?.state === 'success') || (prevSource === 'Antigravity' && !best))) {
+        this.pollAntigravityQuota(false);
       }
     }
   }

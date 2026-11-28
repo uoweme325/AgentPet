@@ -1754,7 +1754,7 @@ try {
             $altRole = $wpfRoles.Items | Where-Object { [string]$_.Tag -ne [string]$Config.Character } | Select-Object -First 1
             $altRole.RaiseEvent([System.Windows.RoutedEventArgs]::new([System.Windows.Controls.MenuItem]::ClickEvent))
         } else {
-            Start-UserBubbleInspection 'deepseek'
+            Start-UserBubbleInspection 'antigravity'
             Pump-Wpf
             Invoke-LeftClickUp $Bubble
         }
@@ -3302,7 +3302,7 @@ try {
     assert.equal(rm.trayHasNativeGutter, false);
     assert.ok(rm.trayMenuCount > 1);
     assert.deepEqual(rm.rootLabels, [
-      '切换角色', '动作形态', '查看并刷新 Codex 额度', '查看并刷新 DeepSeek 余额', '随机台词', '外观',
+      '切换角色', '动作形态', '查看并刷新 Codex 额度', '查看并刷新 Antigravity 额度', '查看并刷新 DeepSeek 余额', '随机台词', '外观',
       '打盹时间', '定时碎碎念', '音效与音量', '状态播报（播报中）', '悬停详情', '查看任务详情', '窗口置顶', '重置位置到右下角'
     ]);
     assert.equal(rm.rootRowHeight, 32);
