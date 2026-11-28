@@ -370,6 +370,7 @@ $DefaultConfig = [ordered]@{
     SleepSeconds      = 60
     AutoQuoteMinutes  = 3          # 0 = off, else minutes between random idle quotes
     BubbleMode             = "quota"    # "quota", "antigravity", "deepseek", or "quote"
+    DoubleClickQuotaMode   = "quota"    # "quota", "antigravity", or "deepseek"
     QuotaStampStyle        = "embossed" # "embossed" or "lineart"
     TrayEnabled            = $true       # show a notification-area icon
     StartHidden            = $false      # start with the pet hidden but tray available
@@ -467,6 +468,9 @@ function Load-Config {
     }
     if ($Config.BubbleMode -notin @("quota", "antigravity", "deepseek", "quote")) {
         $Config.BubbleMode = "quota"
+    }
+    if ($null -eq $loaded -or $null -eq $loaded.DoubleClickQuotaMode -or $Config.DoubleClickQuotaMode -notin @("quota", "antigravity", "deepseek")) {
+        $Config.DoubleClickQuotaMode = if ($Config.BubbleMode -in @("quota", "antigravity", "deepseek")) { [string]$Config.BubbleMode } else { "quota" }
     }
     $Config.HoverDetailsEnabled = [bool]$Config.HoverDetailsEnabled
     # Tray disable switch was removed from the UI, so ensure TrayEnabled always self-heals on load.
@@ -4458,10 +4462,21 @@ function Initialize-TrayIcon {
         $agQuota.Add_Click({ Set-AgentPetWindowVisible $true; Start-UserBubbleInspection "antigravity" })
         $deepseek.Add_Click({ Set-AgentPetWindowVisible $true; Start-UserBubbleInspection "deepseek" })
         $quote.Add_Click({ Set-AgentPetWindowVisible $true; Show-TemporaryQuoteBubble $Config.Character 5.5 })
-        $defQuota.Add_Click({ $Config.BubbleMode = "quota"; Save-Config; if (-not $script:agentBusy) { if (-not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) { Set-ActiveBubblePanel "quota" } } })
-        $defAntigravity.Add_Click({ $Config.BubbleMode = "antigravity"; Save-Config; if (-not $script:agentBusy) { if (-not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) { Set-ActiveBubblePanel "antigravity"; Request-AntigravityQuotaRefresh } } })
-        $defDeepseek.Add_Click({ $Config.BubbleMode = "deepseek"; Save-Config; if (-not $script:agentBusy) { if (-not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) { Set-ActiveBubblePanel "deepseek"; Request-BalanceRefresh } } })
-        $defQuote.Add_Click({ $Config.BubbleMode = "quote"; Save-Config; if (-not $script:agentBusy) { if (-not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) { Set-ActiveBubblePanel "quote" } } })
+        $quota.Tag = "quota"
+        $agQuota.Tag = "antigravity"
+        $deepseek.Tag = "deepseek"
+        foreach ($trayQItem in @($quota, $agQuota, $deepseek)) {
+            $trayQItem.Add_MouseUp({
+                param($sender, $e)
+                if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) {
+                    Set-DefaultDoubleClickQuotaMode ([string]$sender.Tag) -Preview
+                }
+            })
+        }
+        $defQuota.Add_Click({ $Config.BubbleMode = "quota"; $Config.DoubleClickQuotaMode = "quota"; Save-Config; Sync-DefaultQuotaMenuChecks; if (-not $script:agentBusy) { if (-not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) { Set-ActiveBubblePanel "quota" } } })
+        $defAntigravity.Add_Click({ $Config.BubbleMode = "antigravity"; $Config.DoubleClickQuotaMode = "antigravity"; Save-Config; Sync-DefaultQuotaMenuChecks; if (-not $script:agentBusy) { if (-not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) { Set-ActiveBubblePanel "antigravity"; Request-AntigravityQuotaRefresh } } })
+        $defDeepseek.Add_Click({ $Config.BubbleMode = "deepseek"; $Config.DoubleClickQuotaMode = "deepseek"; Save-Config; Sync-DefaultQuotaMenuChecks; if (-not $script:agentBusy) { if (-not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) { Set-ActiveBubblePanel "deepseek"; Request-BalanceRefresh } } })
+        $defQuote.Add_Click({ $Config.BubbleMode = "quote"; Save-Config; Sync-DefaultQuotaMenuChecks; if (-not $script:agentBusy) { if (-not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) { Set-ActiveBubblePanel "quote" } } })
         $stampEmbossedItem.Add_Click({ param($sender, $e); Set-QuotaStampStyle ([string]$sender.Tag) -Preview })
         $stampLineartItem.Add_Click({ param($sender, $e); Set-QuotaStampStyle ([string]$sender.Tag) -Preview })
         $bubbleHide.Add_Click({ $script:manualBubbleHidden = $true; Hide-Bubble })
@@ -6056,6 +6071,71 @@ function Sync-CharacterMenuChecks {
     }
 }
 
+function Get-DefaultDoubleClickQuotaMode {
+    $dbl = [string]$Config.DoubleClickQuotaMode
+    if ($dbl -in @("quota", "antigravity", "deepseek")) { return $dbl }
+    $bm = [string]$Config.BubbleMode
+    if ($bm -in @("quota", "antigravity", "deepseek")) { return $bm }
+    return "quota"
+}
+
+function Sync-DefaultQuotaMenuChecks {
+    $curDef = Get-DefaultDoubleClickQuotaMode
+    foreach ($item in @($script:WpfShowQuotaItem, $script:WpfShowAgQuotaItem, $script:WpfShowDeepSeekItem)) {
+        if ($null -eq $item) { continue }
+        $item.IsCheckable = $false
+        $isDefault = ([string]$item.Tag -eq $curDef)
+        $item.IsChecked = $isDefault
+        $item.ToolTip = if ($isDefault) {
+            "左键：查看并刷新 · 右键：设为双击默认展示（当前默认）"
+        } else {
+            "左键：查看并刷新 · 右键：设为双击默认展示"
+        }
+    }
+    if ($Window -and $Window.ContextMenu) {
+        foreach ($item in $Window.ContextMenu.Items) {
+            if ($item -is [System.Windows.Controls.MenuItem] -and [string]$item.Tag -eq "BubbleDefaultMenu") {
+                foreach ($choice in $item.Items) {
+                    $choice.IsChecked = ([string]$choice.Tag -eq [string]$Config.BubbleMode)
+                }
+            }
+        }
+    }
+    if ($script:TrayMenu -and $script:TrayMenu.Tag) {
+        $m = $script:TrayMenu.Tag
+        if ($m.DefQuota)       { $m.DefQuota.Checked       = ($Config.BubbleMode -eq "quota") }
+        if ($m.DefAntigravity) { $m.DefAntigravity.Checked = ($Config.BubbleMode -eq "antigravity") }
+        if ($m.DefDeepseek)    { $m.DefDeepseek.Checked    = ($Config.BubbleMode -eq "deepseek") }
+        if ($m.DefQuote)       { $m.DefQuote.Checked       = ($Config.BubbleMode -eq "quote") }
+    }
+}
+
+function Set-DefaultDoubleClickQuotaMode([string]$Mode, [switch]$Preview) {
+    $norm = if ($Mode -in @("quota", "antigravity", "deepseek")) { $Mode } else { "quota" }
+    $Config.DoubleClickQuotaMode = $norm
+    if ($Config.BubbleMode -ne "quote") {
+        $Config.BubbleMode = $norm
+    }
+    Save-Config
+    Sync-DefaultQuotaMenuChecks
+    if ($Preview) {
+        Play-ReleaseSound
+        $busy = [bool]$script:agentBusy -or [bool](Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)
+        if (-not $busy) {
+            $script:manualBubbleHidden = $false
+            Set-ActiveBubblePanel $norm
+            if ($norm -eq "deepseek") {
+                Request-BalanceRefresh
+            } elseif ($norm -eq "antigravity") {
+                Request-AntigravityQuotaRefresh
+            } else {
+                Request-QuotaRefresh
+            }
+            Show-Bubble 5.5
+        }
+    }
+}
+
 function Sync-QuotaStampStyleMenuChecks {
     $style = if ([string]$Config.QuotaStampStyle -eq "lineart") { "lineart" } else { "embossed" }
     if ($script:TrayMenu -and $script:TrayMenu.Tag) {
@@ -6234,27 +6314,46 @@ function Build-ContextMenu {
     [void]$cm.Items.Add($miPoseHeader)
     [void]$cm.Items.Add((New-Object System.Windows.Controls.Separator))
 
-    # 2. Quick Actions
+    # 2. Quick Actions (Left-click: inspect & refresh; Right-click: set default double-click quota)
     $miShowQuota = New-Object System.Windows.Controls.MenuItem
     $miShowQuota.Header = "查看并刷新 Codex 额度"
+    $miShowQuota.Tag = "quota"
     $miShowQuota.Add_Click({
         Start-UserBubbleInspection "quota"
     })
+    $script:WpfShowQuotaItem = $miShowQuota
     [void]$cm.Items.Add($miShowQuota)
 
     $miShowAgQuota = New-Object System.Windows.Controls.MenuItem
     $miShowAgQuota.Header = "查看并刷新 Antigravity 额度"
+    $miShowAgQuota.Tag = "antigravity"
     $miShowAgQuota.Add_Click({
         Start-UserBubbleInspection "antigravity"
     })
+    $script:WpfShowAgQuotaItem = $miShowAgQuota
     [void]$cm.Items.Add($miShowAgQuota)
 
     $miShowDeepSeek = New-Object System.Windows.Controls.MenuItem
     $miShowDeepSeek.Header = "查看并刷新 DeepSeek 余额"
+    $miShowDeepSeek.Tag = "deepseek"
     $miShowDeepSeek.Add_Click({
         Start-UserBubbleInspection "deepseek"
     })
+    $script:WpfShowDeepSeekItem = $miShowDeepSeek
     [void]$cm.Items.Add($miShowDeepSeek)
+
+    foreach ($qItem in @($miShowQuota, $miShowAgQuota, $miShowDeepSeek)) {
+        $qItem.IsCheckable = $false
+        $qItem.Add_PreviewMouseRightButtonDown({
+            param($sender, $e)
+            $e.Handled = $true
+        })
+        $qItem.Add_PreviewMouseRightButtonUp({
+            param($sender, $e)
+            $e.Handled = $true
+            Set-DefaultDoubleClickQuotaMode ([string]$sender.Tag) -Preview
+        })
+    }
 
     $miSayQuote = New-Object System.Windows.Controls.MenuItem
     $miSayQuote.Header = "随机台词"
@@ -6284,7 +6383,11 @@ function Build-ContextMenu {
         $bOptItem.Add_Click({
             param($sender, $e)
             $Config.BubbleMode = [string]$sender.Tag
+            if ($Config.BubbleMode -in @("quota", "antigravity", "deepseek")) {
+                $Config.DoubleClickQuotaMode = $Config.BubbleMode
+            }
             Save-Config
+            Sync-DefaultQuotaMenuChecks
             if (-not $script:agentBusy -and -not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) {
                 Set-ActiveBubblePanel $Config.BubbleMode
                 if ($Config.BubbleMode -eq "quote") {
@@ -6713,6 +6816,7 @@ function Build-ContextMenu {
         }
         Sync-WpfTaskCompleteMenu
         Sync-CharacterMenuChecks
+        Sync-DefaultQuotaMenuChecks
     })
     $cm.Add_Closed({ Save-PendingSliderConfig })
 
@@ -6748,6 +6852,7 @@ function Build-ContextMenu {
         @{ Item = $miCharHeader; Data = 'M 10,2 A 3.2,3.2 0 1 1 9.99,2 M 3,17 C 3,10 17,10 17,17' }
         @{ Item = $miPoseHeader; Data = 'M 8,2 Q 9,7 14,8 Q 9,9 8,14 Q 7,9 2,8 Q 7,7 8,2 M 15,11 V 17 M 12,14 H 18' }
         @{ Item = $miShowQuota; Data = 'M 3,15 A 8,8 0 1 1 17,15 H 3 M 9,12 L 13,8' }
+        @{ Item = $miShowAgQuota; Data = 'M 10,2 L 12.2,7.8 L 18,10 L 12.2,12.2 L 10,18 L 7.8,12.2 L 2,10 L 7.8,7.8 Z' }
         @{ Item = $miShowDeepSeek; Data = 'M 16,6 H 4 Q 2,6 2,8 V 15 Q 2,17 4,17 H 16 Q 18,17 18,15 V 8 Q 18,6 16,6 M 3,6 L 14,3 Q 16,3 16,6 M 18,10 H 13 A 1.5,1.5 0 0 0 13,13 H 18' }
         @{ Item = $miSayQuote; Data = 'M 5,14 L 3,17 V 12 A 7,7 0 1 1 9,16 Q 7,16 5,14 Z M 6,9 H 14 M 6,12 H 11' }
         @{ Item = $miBubbleDefault; Data = 'M 5,15 L 3,17 V 12 A 7,7 0 1 1 9,16 Q 7,16 5,15 Z M 6,9 H 13 M 8,7 V 11' }
@@ -6775,10 +6880,11 @@ function Build-ContextMenu {
         $row.Item.Icon = $icon
         $row.Item.MinHeight = 32
     }
-    foreach ($item in @($miShowQuota, $miShowDeepSeek, $miSayQuote)) {
+    foreach ($item in @($miShowQuota, $miShowAgQuota, $miShowDeepSeek, $miSayQuote)) {
         $item.SetResourceReference([System.Windows.Controls.Control]::BackgroundProperty, 'MenuQuickBrush')
     }
 
+    Sync-DefaultQuotaMenuChecks
     $Window.ContextMenu = $cm
 }
 
@@ -6805,6 +6911,9 @@ $script:mouseDownScreen   = New-Object System.Windows.Point(0, 0)
 $script:winStartLeft          = 0.0
 $script:winStartTop           = 0.0
 $script:releasingPetMouseUp   = $false
+$script:petClickPendingDouble = $false
+$script:lastPetClickUpUtc     = [DateTime]::MinValue
+$script:lastPetClickScreenPt  = New-Object System.Windows.Point(-9999, -9999)
 
 $PetImage.Add_MouseLeftButtonDown({
     param($s, $e)
@@ -6815,6 +6924,15 @@ $PetImage.Add_MouseLeftButtonDown({
     $script:dpiX = if ($source -and $source.CompositionTarget) { $source.CompositionTarget.TransformToDevice.M11 } else { 1.0 }
     $script:dpiY = if ($source -and $source.CompositionTarget) { $source.CompositionTarget.TransformToDevice.M22 } else { 1.0 }
     $script:mouseDownScreen = $PetImage.PointToScreen($e.GetPosition($PetImage))
+    $dblMs = [System.Windows.Forms.SystemInformation]::DoubleClickTime
+    if ($dblMs -le 0) { $dblMs = 500 }
+    $isDbl = ($e.ClickCount -ge 2) -or (
+        $script:lastPetClickUpUtc -gt [DateTime]::MinValue -and
+        (([DateTime]::UtcNow - $script:lastPetClickUpUtc).TotalMilliseconds -le $dblMs) -and
+        ([Math]::Abs(($script:mouseDownScreen.X - $script:lastPetClickScreenPt.X) / $script:dpiX) -le 6.0) -and
+        ([Math]::Abs(($script:mouseDownScreen.Y - $script:lastPetClickScreenPt.Y) / $script:dpiY) -le 6.0)
+    )
+    $script:petClickPendingDouble = [bool]$isDbl
     $script:winStartLeft = $Window.Left
     $script:winStartTop  = $Window.Top
     [void]$PetImage.CaptureMouse()
@@ -6831,6 +6949,8 @@ $PetImage.Add_MouseMove({
         $dy = ($curScreen.Y - $script:mouseDownScreen.Y) / $script:dpiY
         if ((-not $script:isDragging) -and ([Math]::Abs($dx) -gt 5 -or [Math]::Abs($dy) -gt 5)) {
             $script:isDragging = $true
+            $script:petClickPendingDouble = $false
+            $script:lastPetClickUpUtc = [DateTime]::MinValue
             Close-HoverDetailCard
         }
         if ($script:isDragging) {
@@ -6853,7 +6973,9 @@ function Release-PetMouseCapture {
 $PetImage.Add_MouseLeftButtonUp({
     param($s, $e)
     $wasDragging = [bool]$script:isDragging
+    $isDoubleClick = [bool]$script:petClickPendingDouble
     $script:isDragging = $false
+    $script:petClickPendingDouble = $false
     $script:releasingPetMouseUp = $true
     try {
         Release-PetMouseCapture
@@ -6861,13 +6983,31 @@ $PetImage.Add_MouseLeftButtonUp({
         $script:releasingPetMouseUp = $false
     }
     if ($wasDragging) {
+        $script:lastPetClickUpUtc = [DateTime]::MinValue
         Clamp-CharacterWindowPosition
         $Config.Left = [Math]::Round($Window.Left)
         $Config.Top  = [Math]::Round($Window.Top)
         Save-Config
         Update-Facing
         Trigger-PetBounce
+    } elseif ($isDoubleClick) {
+        $script:lastPetClickUpUtc = [DateTime]::MinValue
+        $script:manualBubbleHidden = $false
+        Trigger-PetBounce
+        Play-ReleaseSound
+        $script:happyUntil = [DateTime]::UtcNow.AddSeconds(1.8)
+        if ($script:agentBusy -and $script:lastAgentState -in @("waiting", "approval")) {
+            Stop-UserBubbleInspection
+            Set-ActiveBubblePanel "work"
+            Show-Bubble 0
+        } else {
+            if (-not $script:agentBusy) { Set-PetSprite "happy" }
+            $dblMode = Get-DefaultDoubleClickQuotaMode
+            Start-UserBubbleInspection $dblMode
+        }
     } else {
+        $script:lastPetClickUpUtc = [DateTime]::UtcNow
+        $script:lastPetClickScreenPt = $script:mouseDownScreen
         Stop-UserBubbleInspection
         $script:manualBubbleHidden = $false
         Trigger-PetBounce
