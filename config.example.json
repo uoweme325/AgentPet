@@ -10,6 +10,7 @@
     "SleepSeconds": 300,
     "AutoQuoteMinutes": 3,
     "BubbleMode": "quota",
+    "DoubleClickQuotaMode": "quota",
     "QuotaStampStyle": "embossed",
     "TrayEnabled": true,
     "StartHidden": false,

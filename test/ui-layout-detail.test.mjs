@@ -1754,7 +1754,7 @@ try {
             $altRole = $wpfRoles.Items | Where-Object { [string]$_.Tag -ne [string]$Config.Character } | Select-Object -First 1
             $altRole.RaiseEvent([System.Windows.RoutedEventArgs]::new([System.Windows.Controls.MenuItem]::ClickEvent))
         } else {
-            Start-UserBubbleInspection 'deepseek'
+            Start-UserBubbleInspection 'antigravity'
             Pump-Wpf
             Invoke-LeftClickUp $Bubble
         }
@@ -2748,6 +2748,133 @@ try {
 
     Build-ContextMenu
 
+    # Case 29: Right-clicking Codex/Antigravity/DSH menu items sets default double-click quota
+    $doubleClickQuotaCase = [ordered]@{}
+    $origDblReqQ = (Get-Item function:global:Request-QuotaRefresh).ScriptBlock
+    $origDblReqAg = (Get-Item function:global:Request-AntigravityQuotaRefresh).ScriptBlock
+    $origDblReqBal = (Get-Item function:global:Request-BalanceRefresh).ScriptBlock
+    function global:Request-QuotaRefresh { $script:refreshingUntil = [DateTime]::UtcNow.AddSeconds(14) }
+    function global:Request-AntigravityQuotaRefresh { $script:agRefreshingUntil = [DateTime]::UtcNow.AddSeconds(14) }
+    function global:Request-BalanceRefresh([switch]$Silent) { $script:balanceRequestTimeout = [DateTime]::UtcNow.AddSeconds(15) }
+    function Invoke-MenuRightClick($menuItem) {
+        $dev = [System.Windows.Input.Mouse]::PrimaryDevice
+        $rDown = [System.Windows.Input.MouseButtonEventArgs]::new($dev, 0, [System.Windows.Input.MouseButton]::Right)
+        $rDown.RoutedEvent = [System.Windows.UIElement]::PreviewMouseRightButtonDownEvent
+        $menuItem.RaiseEvent($rDown)
+        $rUp = [System.Windows.Input.MouseButtonEventArgs]::new($dev, 0, [System.Windows.Input.MouseButton]::Right)
+        $rUp.RoutedEvent = [System.Windows.UIElement]::PreviewMouseRightButtonUpEvent
+        $menuItem.RaiseEvent($rUp)
+        Pump-Wpf
+        return [ordered]@{ downHandled = [bool]$rDown.Handled; upHandled = [bool]$rUp.Handled }
+    }
+    function Invoke-PetDoubleClick {
+        $dev = [System.Windows.Input.Mouse]::PrimaryDevice
+        $script:isDragging = $false
+        $script:lastPetClickUpUtc = [DateTime]::MinValue
+        for ($c = 0; $c -lt 2; $c++) {
+            $d = [System.Windows.Input.MouseButtonEventArgs]::new($dev, 0, [System.Windows.Input.MouseButton]::Left)
+            $d.RoutedEvent = [System.Windows.UIElement]::MouseLeftButtonDownEvent
+            $PetImage.RaiseEvent($d)
+            $u = [System.Windows.Input.MouseButtonEventArgs]::new($dev, 0, [System.Windows.Input.MouseButton]::Left)
+            $u.RoutedEvent = [System.Windows.UIElement]::MouseLeftButtonUpEvent
+            $PetImage.RaiseEvent($u)
+        }
+        Pump-Wpf
+    }
+    try {
+        Apply-AgentStatus ([pscustomobject]@{ state = 'idle' })
+        Stop-UserBubbleInspection
+        Hide-Bubble
+        Pump-Wpf
+        $Config.BubbleMode = 'quota'
+        $Config.DoubleClickQuotaMode = 'quota'
+        Build-ContextMenu
+        Pump-Wpf
+
+        $doubleClickQuotaCase.initDefault = Get-DefaultDoubleClickQuotaMode
+        $doubleClickQuotaCase.initChecks = [ordered]@{
+            codex = [bool]$script:WpfShowQuotaItem.IsChecked
+            ag    = [bool]$script:WpfShowAgQuotaItem.IsChecked
+            dsh   = [bool]$script:WpfShowDeepSeekItem.IsChecked
+        }
+
+        # Left-click Antigravity menu item inspects it WITHOUT changing default
+        $script:WpfShowAgQuotaItem.RaiseEvent([System.Windows.RoutedEventArgs]::new([System.Windows.Controls.MenuItem]::ClickEvent))
+        Pump-Wpf
+        $doubleClickQuotaCase.leftClickPanel = [string]$script:currentBubblePanel
+        $doubleClickQuotaCase.leftClickKeptDefault = [string]$Config.DoubleClickQuotaMode
+        $doubleClickQuotaCase.leftClickKeptCodexCheck = [bool]$script:WpfShowQuotaItem.IsChecked
+        $doubleClickQuotaCase.leftClickAgUnchecked = (-not [bool]$script:WpfShowAgQuotaItem.IsChecked)
+
+        # Right-click Antigravity -> sets default, persists, checks Antigravity, double-click opens Antigravity
+        $rcAg = Invoke-MenuRightClick $script:WpfShowAgQuotaItem
+        $diskAg = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        Stop-UserBubbleInspection
+        Hide-Bubble
+        Pump-Wpf
+        Invoke-PetDoubleClick
+        $doubleClickQuotaCase.rightClickAg = [ordered]@{
+            handled = ($rcAg.downHandled -and $rcAg.upHandled)
+            cfg     = [string]$Config.DoubleClickQuotaMode
+            disk    = [string]$diskAg.DoubleClickQuotaMode
+            checks  = @([bool]$script:WpfShowQuotaItem.IsChecked, [bool]$script:WpfShowAgQuotaItem.IsChecked, [bool]$script:WpfShowDeepSeekItem.IsChecked)
+            dblPanel = [string]$script:currentBubblePanel
+            dblInspect = [string]$script:userInspectPanel
+            dblOpen = [bool]$script:isBubbleOpen
+        }
+
+        # Right-click DeepSeek (DSH) while BubbleMode='quote' -> keeps BubbleMode='quote', sets DoubleClickQuotaMode='deepseek',
+        # and double-clicking pet while quote bubble is already open switches to 'deepseek'
+        $Config.BubbleMode = 'quote'
+        $rcDsh = Invoke-MenuRightClick $script:WpfShowDeepSeekItem
+        $diskDsh = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        Show-TemporaryQuoteBubble $Config.Character 5.5
+        Pump-Wpf
+        $quoteBeforeDbl = [string]$script:currentBubblePanel
+        Invoke-PetDoubleClick
+        $doubleClickQuotaCase.rightClickDsh = [ordered]@{
+            handled = ($rcDsh.downHandled -and $rcDsh.upHandled)
+            cfg     = [string]$Config.DoubleClickQuotaMode
+            disk    = [string]$diskDsh.DoubleClickQuotaMode
+            bubbleModePreserved = [string]$Config.BubbleMode
+            checks  = @([bool]$script:WpfShowQuotaItem.IsChecked, [bool]$script:WpfShowAgQuotaItem.IsChecked, [bool]$script:WpfShowDeepSeekItem.IsChecked)
+            quoteBeforeDbl = $quoteBeforeDbl
+            dblPanel = [string]$script:currentBubblePanel
+            dblInspect = [string]$script:userInspectPanel
+        }
+
+        # Right-click Codex -> restores 'quota', and during busy 'working' state double-click opens 'antigravity' when set
+        $rcCodex = Invoke-MenuRightClick $script:WpfShowQuotaItem
+        $doubleClickQuotaCase.rightClickCodex = [ordered]@{
+            handled = ($rcCodex.downHandled -and $rcCodex.upHandled)
+            cfg     = [string]$Config.DoubleClickQuotaMode
+            checks  = @([bool]$script:WpfShowQuotaItem.IsChecked, [bool]$script:WpfShowAgQuotaItem.IsChecked, [bool]$script:WpfShowDeepSeekItem.IsChecked)
+        }
+        [void](Invoke-MenuRightClick $script:WpfShowAgQuotaItem)
+        Set-WorkPayload -source 'Codex' -task 'busy double click check' -state 'working'
+        Invoke-PetDoubleClick
+        $doubleClickQuotaCase.busyWorkingDblPanel = [string]$script:currentBubblePanel
+
+        # Urgent 'approval' keeps 'work' panel on double-click
+        Set-WorkPayload -source 'Codex' -task 'approval blocks double click' -state 'approval'
+        Invoke-PetDoubleClick
+        $doubleClickQuotaCase.approvalDblPanel = [string]$script:currentBubblePanel
+    } finally {
+        Apply-AgentStatus ([pscustomobject]@{ state = 'idle' })
+        Stop-UserBubbleInspection
+        Hide-Bubble
+        $Config.BubbleMode = 'quota'
+        $Config.DoubleClickQuotaMode = 'quota'
+        $script:refreshingUntil = [DateTime]::MinValue
+        $script:agRefreshingUntil = [DateTime]::MinValue
+        $script:balanceRequestTimeout = $null
+        Set-Item -Path function:global:Request-QuotaRefresh -Value $origDblReqQ
+        Set-Item -Path function:global:Request-AntigravityQuotaRefresh -Value $origDblReqAg
+        Set-Item -Path function:global:Request-BalanceRefresh -Value $origDblReqBal
+        Build-ContextMenu
+        Pump-Wpf
+    }
+
     # The main harness omits startup/exit handlers. Register the production exit hook
     # and change a slider in a closed menu to isolate the window-exit save fallback.
     $closedHook = $repositoryAst.Find({ param($node)
@@ -2837,6 +2964,7 @@ try {
         batchTwoDetail = $batchTwoDetail
         batchOne            = $batchOne
         dragReleaseCase     = $dragTestCheck
+        doubleClickQuotaCase = $doubleClickQuotaCase
     }
     Write-Output ('RESULT_JSON:' + ($out | ConvertTo-Json -Depth 6 -Compress))
 } finally {
@@ -3302,7 +3430,7 @@ try {
     assert.equal(rm.trayHasNativeGutter, false);
     assert.ok(rm.trayMenuCount > 1);
     assert.deepEqual(rm.rootLabels, [
-      '切换角色', '动作形态', '查看并刷新 Codex 额度', '查看并刷新 DeepSeek 余额', '随机台词', '外观',
+      '切换角色', '动作形态', '查看并刷新 Codex 额度', '查看并刷新 Antigravity 额度', '查看并刷新 DeepSeek 余额', '随机台词', '外观',
       '打盹时间', '定时碎碎念', '音效与音量', '状态播报（播报中）', '悬停详情', '查看任务详情', '窗口置顶', '重置位置到右下角'
     ]);
     assert.equal(rm.rootRowHeight, 32);
@@ -3560,6 +3688,35 @@ try {
     assert.equal(drc.savedTop, 310, 'Case 28: drag-release must persist updated Window.Top');
     assert.equal(drc.lostBounceCount, 1, 'Case 28: unexpected LostMouseCapture must recover pressed pose once');
     assert.equal(drc.lostIsDragging, false, 'Case 28: unexpected LostMouseCapture must clear isDragging');
+
+    const dcq = data.doubleClickQuotaCase;
+    assert.ok(dcq, 'Case 29: doubleClickQuotaCase output must exist');
+    assert.equal(dcq.initDefault, 'quota');
+    assert.deepEqual(dcq.initChecks, { codex: true, ag: false, dsh: false });
+    assert.equal(dcq.leftClickPanel, 'antigravity', 'Case 29: left-click still inspects Antigravity');
+    assert.equal(dcq.leftClickKeptDefault, 'quota', 'Case 29: left-click must not change DoubleClickQuotaMode');
+    assert.equal(dcq.leftClickKeptCodexCheck, true);
+    assert.equal(dcq.leftClickAgUnchecked, true);
+    assert.equal(dcq.rightClickAg.handled, true);
+    assert.equal(dcq.rightClickAg.cfg, 'antigravity');
+    assert.equal(dcq.rightClickAg.disk, 'antigravity');
+    assert.deepEqual(dcq.rightClickAg.checks, [false, true, false]);
+    assert.equal(dcq.rightClickAg.dblPanel, 'antigravity');
+    assert.equal(dcq.rightClickAg.dblInspect, 'antigravity');
+    assert.equal(dcq.rightClickAg.dblOpen, true);
+    assert.equal(dcq.rightClickDsh.handled, true);
+    assert.equal(dcq.rightClickDsh.cfg, 'deepseek');
+    assert.equal(dcq.rightClickDsh.disk, 'deepseek');
+    assert.equal(dcq.rightClickDsh.bubbleModePreserved, 'quote');
+    assert.deepEqual(dcq.rightClickDsh.checks, [false, false, true]);
+    assert.equal(dcq.rightClickDsh.quoteBeforeDbl, 'quote');
+    assert.equal(dcq.rightClickDsh.dblPanel, 'deepseek');
+    assert.equal(dcq.rightClickDsh.dblInspect, 'deepseek');
+    assert.equal(dcq.rightClickCodex.handled, true);
+    assert.equal(dcq.rightClickCodex.cfg, 'quota');
+    assert.deepEqual(dcq.rightClickCodex.checks, [true, false, false]);
+    assert.equal(dcq.busyWorkingDblPanel, 'antigravity');
+    assert.equal(dcq.approvalDblPanel, 'work');
 
     console.log('PASS: ui-layout-detail (Option B themes/split, fade closure, menu scope, DeepSeek FontScale & DetailWindow HWND sync)');
   } finally {

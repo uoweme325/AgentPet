@@ -70,6 +70,8 @@ $ConfigBakPath = Join-Path $BaseDir "config.json.bak"
 $RuntimeStatusPath = Join-Path $BaseDir "runtime-status.json"
 $RuntimeQuotaPath = Join-Path $BaseDir "runtime-quota.json"
 $RefreshFlagPath = Join-Path $BaseDir "refresh-quota.flag"
+$RuntimeAntigravityQuotaPath = Join-Path $BaseDir "runtime-antigravity-quota.json"
+$RefreshAntigravityQuotaFlagPath = Join-Path $BaseDir "refresh-antigravity-quota.flag"
 $RuntimeBalancePath = Join-Path $BaseDir "runtime-balance.json"
 $RefreshBalanceFlagPath = Join-Path $BaseDir "refresh-balance.flag"
 $MonitorScript = Join-Path (Join-Path $BaseDir "runtime") "agent-monitor.mjs"
@@ -367,7 +369,8 @@ $DefaultConfig = [ordered]@{
     Topmost           = $true
     SleepSeconds      = 60
     AutoQuoteMinutes  = 3          # 0 = off, else minutes between random idle quotes
-    BubbleMode             = "quota"    # "quota", "deepseek", or "quote"
+    BubbleMode             = "quota"    # "quota", "antigravity", "deepseek", or "quote"
+    DoubleClickQuotaMode   = "quota"    # "quota", "antigravity", or "deepseek"
     QuotaStampStyle        = "embossed" # "embossed" or "lineart"
     TrayEnabled            = $true       # show a notification-area icon
     StartHidden            = $false      # start with the pet hidden but tray available
@@ -463,8 +466,11 @@ function Load-Config {
     } else {
         Save-Config
     }
-    if ($Config.BubbleMode -notin @("quota", "deepseek", "quote")) {
+    if ($Config.BubbleMode -notin @("quota", "antigravity", "deepseek", "quote")) {
         $Config.BubbleMode = "quota"
+    }
+    if ($null -eq $loaded -or $null -eq $loaded.DoubleClickQuotaMode -or $Config.DoubleClickQuotaMode -notin @("quota", "antigravity", "deepseek")) {
+        $Config.DoubleClickQuotaMode = if ($Config.BubbleMode -in @("quota", "antigravity", "deepseek")) { [string]$Config.BubbleMode } else { "quota" }
     }
     $Config.HoverDetailsEnabled = [bool]$Config.HoverDetailsEnabled
     # Tray disable switch was removed from the UI, so ensure TrayEnabled always self-heals on load.
@@ -1363,7 +1369,7 @@ function Update-Theme {
 
     $BubbleBorder.Background      = $bgBrush
     $BubbleBorder.BorderBrush     = $borderBrush
-    if ($script:currentBubblePanel -ne "quota") {
+    if ($script:currentBubblePanel -notin @("quota", "antigravity")) {
         $BubbleBorder.BorderThickness = [System.Windows.Thickness]::new(2.2)
     }
     if ($Tail) {
@@ -1406,7 +1412,7 @@ function Update-Theme {
         if ($WorkTask.Text -cne $nextWorkText) { $WorkTask.Text = $nextWorkText }
     }
     $activeWorkState = if ($script:currentBubblePanel -eq "work" -and $script:lastAgentState) { $script:lastAgentState } else { "working" }
-    if ($script:currentBubblePanel -ne "quota") {
+    if ($script:currentBubblePanel -notin @("quota", "antigravity")) {
         [void](Apply-WorkVisualStyle $activeWorkState $t)
     }
     if ($script:currentBubblePanel -eq "work" -and $WorkStatusPanel -and $WorkStatusPanel.Visibility -eq [System.Windows.Visibility]::Visible) {
@@ -1424,7 +1430,11 @@ function Update-Theme {
     }
     $ShortQuotaStamp.Source = $stamp
     $WorkBodyWatermark.Source = $stamp
-    $QuotaSourceIcon.Source = $script:AgentIcons["codex"]
+    $QuotaSourceIcon.Source = if ($script:currentBubblePanel -eq "antigravity" -and $script:AgentIcons["antigravity"]) {
+        $script:AgentIcons["antigravity"]
+    } else {
+        $script:AgentIcons["codex"]
+    }
     $QuotaHeader.Foreground      = $accentBrush
     $QuotaPlanBadge.Background   = $badgeBg
     $QuotaPlanText.Foreground    = $badgeFg
@@ -1458,7 +1468,7 @@ function Sync-BubbleGeometryAndAnchor {
     $bs = [Math]::Max(0.8, [Math]::Min(1.3, $bs))
     $isWork = ($script:currentBubblePanel -eq "work")
 
-    $isTicket = ($script:currentBubblePanel -eq "quota")
+    $isTicket = ($script:currentBubblePanel -in @("quota", "antigravity"))
     $targetW = if ($isWork -or $isTicket) { 254.0 } else { 264.0 }
     # Keep the original non-work card center and bottom anchor as the ticket narrows.
     $baseLeft = if ($isWork) { 30.0 } elseif ($isTicket) { 31.0 } else { 26.0 }
@@ -1944,7 +1954,7 @@ function Update-FontScale {
     $QuoteText.LineHeight      = [Math]::Round(20.0 * $fs, 1)
     $QuoteText.MaxHeight       = 3 * $QuoteText.LineHeight
     Sync-DeepSeekFontScale
-    if ($script:currentBubblePanel -in @("quote", "quota")) {
+    if ($script:currentBubblePanel -in @("quote", "quota", "antigravity")) {
         Sync-BubbleGeometryAndAnchor
     } else {
         Update-WorkTaskLineBudget
@@ -3692,7 +3702,7 @@ function Show-ScalePreviewBubble {
     Show-Bubble -HoldSeconds 5.5 -Force
 }
 
-function Start-UserBubbleInspection([ValidateSet('quota', 'deepseek')][string]$mode) {
+function Start-UserBubbleInspection([ValidateSet('quota', 'antigravity', 'deepseek')][string]$mode) {
     $script:quoteInspectActive = $false
     $script:userInspectPanel = $mode
     $script:userInspectHovering = $false
@@ -3703,6 +3713,8 @@ function Start-UserBubbleInspection([ValidateSet('quota', 'deepseek')][string]$m
     Show-Bubble 0 -Force
     if ($mode -eq 'quota') {
         Request-QuotaRefresh
+    } elseif ($mode -eq 'antigravity') {
+        Request-AntigravityQuotaRefresh
     } else {
         Request-BalanceRefresh
     }
@@ -3721,6 +3733,8 @@ function Update-UserBubbleInspection([DateTime]$now, [bool]$hovered) {
     # Existing request deadlines cover success, failure, cooldown and timeout.
     $pending = if ($script:userInspectPanel -eq 'quota') {
         $script:refreshingUntil -gt $now
+    } elseif ($script:userInspectPanel -eq 'antigravity') {
+        $script:agRefreshingUntil -gt $now
     } else {
         $script:balanceRequestTimeout -and $script:balanceRequestTimeout -gt $now
     }
@@ -3881,6 +3895,77 @@ function Set-ActiveBubblePanel([string]$mode) {
     }
 
     $t = Get-CurrentTheme
+    if ($mode -in @("quota", "antigravity")) {
+        if ($mode -eq "antigravity") {
+            if ($QuotaSourceIcon) {
+                $QuotaSourceIcon.Source = if ($script:AgentIcons["antigravity"]) { $script:AgentIcons["antigravity"] } else { $script:AgentIcons["codex"] }
+            }
+            if ($QuotaHeader) { $QuotaHeader.Text = "Antigravity 额度" }
+            if ($RefreshQuotaBtn) {
+                $RefreshQuotaBtn.ToolTip = "立即刷新 Antigravity 额度"
+                [System.Windows.Automation.AutomationProperties]::SetName($RefreshQuotaBtn, "立即刷新 Antigravity 额度")
+                Set-RefreshButtonBusy $RefreshQuotaBtn ($script:agRefreshingUntil -gt [DateTime]::UtcNow)
+            }
+            if ($script:lastAgQuotaObject) {
+                Render-AntigravityQuotaObject $script:lastAgQuotaObject
+            } else {
+                $script:showProResetRow = $false
+                $script:resetCardCount = $null
+                $script:lastShortRemaining = $null
+                $script:lastWeekRemaining = $null
+                $ShortTrack.Visibility = [System.Windows.Visibility]::Visible
+                $ShortReset.Visibility = [System.Windows.Visibility]::Visible
+                $QuotaShortCaption.Visibility = [System.Windows.Visibility]::Collapsed
+                $ShortPercent.Visibility = [System.Windows.Visibility]::Visible
+                $QuotaResetClock.Visibility = [System.Windows.Visibility]::Collapsed
+                $QuotaPlanText.Text = ""
+                $QuotaPlanBadge.Visibility = [System.Windows.Visibility]::Collapsed
+                $QuotaPlanBadge.Cursor = $null
+                $QuotaResetNotice.Text = ""
+                $ShortLabel.Text = "5 小时"
+                $WeekLabel.Text = "每周"
+                $ShortReset.Text = "检测中..."
+                $WeekReset.Text = "实时同步中"
+                $QuotaPanel.ToolTip = "Antigravity 额度"
+                $QuotaPlanBadge.ToolTip = $null
+                Update-QuotaColors
+            }
+        } else {
+            if ($QuotaSourceIcon) { $QuotaSourceIcon.Source = $script:AgentIcons["codex"] }
+            if ($QuotaHeader) { $QuotaHeader.Text = "Codex 剩余额度" }
+            if ($RefreshQuotaBtn) {
+                $RefreshQuotaBtn.ToolTip = "立即刷新 Codex 额度"
+                [System.Windows.Automation.AutomationProperties]::SetName($RefreshQuotaBtn, "立即刷新 Codex 额度")
+                Set-RefreshButtonBusy $RefreshQuotaBtn ($script:refreshingUntil -gt [DateTime]::UtcNow)
+            }
+            if ($QuotaPlanBadge) {
+                $QuotaPlanBadge.Cursor = $null
+                $QuotaPlanBadge.ToolTip = $null
+            }
+            if ($QuotaPanel) { $QuotaPanel.ToolTip = $null }
+            if ($script:lastQuotaObject) {
+                Render-CodexQuotaObject $script:lastQuotaObject
+            } else {
+                $script:showProResetRow = $false
+                $script:resetCardCount = $null
+                $script:lastShortRemaining = $null
+                $script:lastWeekRemaining = $null
+                $ShortTrack.Visibility = [System.Windows.Visibility]::Visible
+                $ShortReset.Visibility = [System.Windows.Visibility]::Visible
+                $QuotaShortCaption.Visibility = [System.Windows.Visibility]::Collapsed
+                $ShortPercent.Visibility = [System.Windows.Visibility]::Visible
+                $QuotaResetClock.Visibility = [System.Windows.Visibility]::Collapsed
+                $QuotaPlanText.Text = ""
+                $QuotaPlanBadge.Visibility = [System.Windows.Visibility]::Collapsed
+                $QuotaResetNotice.Text = ""
+                $ShortLabel.Text = "5 小时"
+                $WeekLabel.Text = "每周"
+                $ShortReset.Text = "实时同步中"
+                $WeekReset.Text = "实时同步中"
+                Update-QuotaColors
+            }
+        }
+    }
     if ($mode -eq "work") {
         $activeState = if ($script:lastAgentState) { $script:lastAgentState } else { "working" }
         [void](Apply-WorkVisualStyle $activeState $t)
@@ -4238,18 +4323,20 @@ function Initialize-TrayIcon {
         $bubble = New-Object System.Windows.Forms.ToolStripMenuItem("气泡看板")
         $work = New-Object System.Windows.Forms.ToolStripMenuItem("Agent 工作状态")
         $quota = New-Object System.Windows.Forms.ToolStripMenuItem("Codex 额度")
+        $agQuota = New-Object System.Windows.Forms.ToolStripMenuItem("Antigravity 额度")
         $deepseek = New-Object System.Windows.Forms.ToolStripMenuItem("DeepSeek 余额")
         $quote = New-Object System.Windows.Forms.ToolStripMenuItem("随机台词")
         $bubbleHide = New-Object System.Windows.Forms.ToolStripMenuItem("隐藏气泡")
-        [void]$bubble.DropDownItems.Add($work); [void]$bubble.DropDownItems.Add($quota); [void]$bubble.DropDownItems.Add($deepseek); [void]$bubble.DropDownItems.Add($quote)
+        [void]$bubble.DropDownItems.Add($work); [void]$bubble.DropDownItems.Add($quota); [void]$bubble.DropDownItems.Add($agQuota); [void]$bubble.DropDownItems.Add($deepseek); [void]$bubble.DropDownItems.Add($quote)
         [void]$bubble.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator)); [void]$bubble.DropDownItems.Add($bubbleHide)
         [void]$menu.Items.Add($bubble)
 
         $bubbleDefault = New-Object System.Windows.Forms.ToolStripMenuItem("气泡默认偏好")
         $defQuota = New-Object System.Windows.Forms.ToolStripMenuItem("Codex 额度")
+        $defAntigravity = New-Object System.Windows.Forms.ToolStripMenuItem("Antigravity 额度")
         $defDeepseek = New-Object System.Windows.Forms.ToolStripMenuItem("DeepSeek 余额")
         $defQuote = New-Object System.Windows.Forms.ToolStripMenuItem("随机台词")
-        [void]$bubbleDefault.DropDownItems.Add($defQuota); [void]$bubbleDefault.DropDownItems.Add($defDeepseek); [void]$bubbleDefault.DropDownItems.Add($defQuote)
+        [void]$bubbleDefault.DropDownItems.Add($defQuota); [void]$bubbleDefault.DropDownItems.Add($defAntigravity); [void]$bubbleDefault.DropDownItems.Add($defDeepseek); [void]$bubbleDefault.DropDownItems.Add($defQuote)
         [void]$menu.Items.Add($bubbleDefault)
 
         $stampStyleMenu = New-Object System.Windows.Forms.ToolStripMenuItem("气泡印章风格")
@@ -4372,11 +4459,24 @@ function Initialize-TrayIcon {
         $hide.Add_Click({ Set-AgentPetWindowVisible $false })
         $work.Add_Click({ $script:manualBubbleHidden = $false; Set-AgentPetWindowVisible $true; Set-ActiveBubblePanel "work"; Show-Bubble 0 -Force })
         $quota.Add_Click({ Set-AgentPetWindowVisible $true; Start-UserBubbleInspection "quota" })
+        $agQuota.Add_Click({ Set-AgentPetWindowVisible $true; Start-UserBubbleInspection "antigravity" })
         $deepseek.Add_Click({ Set-AgentPetWindowVisible $true; Start-UserBubbleInspection "deepseek" })
         $quote.Add_Click({ Set-AgentPetWindowVisible $true; Show-TemporaryQuoteBubble $Config.Character 5.5 })
-        $defQuota.Add_Click({ $Config.BubbleMode = "quota"; Save-Config; if (-not $script:agentBusy) { if (-not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) { Set-ActiveBubblePanel "quota" } } })
-        $defDeepseek.Add_Click({ $Config.BubbleMode = "deepseek"; Save-Config; if (-not $script:agentBusy) { if (-not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) { Set-ActiveBubblePanel "deepseek"; Request-BalanceRefresh } } })
-        $defQuote.Add_Click({ $Config.BubbleMode = "quote"; Save-Config; if (-not $script:agentBusy) { if (-not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) { Set-ActiveBubblePanel "quote" } } })
+        $quota.Tag = "quota"
+        $agQuota.Tag = "antigravity"
+        $deepseek.Tag = "deepseek"
+        foreach ($trayQItem in @($quota, $agQuota, $deepseek)) {
+            $trayQItem.Add_MouseUp({
+                param($sender, $e)
+                if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) {
+                    Set-DefaultDoubleClickQuotaMode ([string]$sender.Tag) -Preview
+                }
+            })
+        }
+        $defQuota.Add_Click({ $Config.BubbleMode = "quota"; $Config.DoubleClickQuotaMode = "quota"; Save-Config; Sync-DefaultQuotaMenuChecks; if (-not $script:agentBusy) { if (-not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) { Set-ActiveBubblePanel "quota" } } })
+        $defAntigravity.Add_Click({ $Config.BubbleMode = "antigravity"; $Config.DoubleClickQuotaMode = "antigravity"; Save-Config; Sync-DefaultQuotaMenuChecks; if (-not $script:agentBusy) { if (-not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) { Set-ActiveBubblePanel "antigravity"; Request-AntigravityQuotaRefresh } } })
+        $defDeepseek.Add_Click({ $Config.BubbleMode = "deepseek"; $Config.DoubleClickQuotaMode = "deepseek"; Save-Config; Sync-DefaultQuotaMenuChecks; if (-not $script:agentBusy) { if (-not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) { Set-ActiveBubblePanel "deepseek"; Request-BalanceRefresh } } })
+        $defQuote.Add_Click({ $Config.BubbleMode = "quote"; Save-Config; Sync-DefaultQuotaMenuChecks; if (-not $script:agentBusy) { if (-not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) { Set-ActiveBubblePanel "quote" } } })
         $stampEmbossedItem.Add_Click({ param($sender, $e); Set-QuotaStampStyle ([string]$sender.Tag) -Preview })
         $stampLineartItem.Add_Click({ param($sender, $e); Set-QuotaStampStyle ([string]$sender.Tag) -Preview })
         $bubbleHide.Add_Click({ $script:manualBubbleHidden = $true; Hide-Bubble })
@@ -4453,6 +4553,7 @@ function Initialize-TrayIcon {
         $script:NotifyIcon.Add_DoubleClick({ Set-AgentPetWindowVisible $true })
         $menu.Tag = @{
             DefQuota         = $defQuota
+            DefAntigravity   = $defAntigravity
             DefDeepseek      = $defDeepseek
             DefQuote         = $defQuote
             StampStyleMenu   = $stampStyleMenu
@@ -4481,6 +4582,7 @@ function Initialize-TrayIcon {
             Update-TrayMenuTheme
             Update-TrayTooltip -Force
             $m.DefQuota.Checked    = ($Config.BubbleMode -eq "quota")
+            $m.DefAntigravity.Checked = ($Config.BubbleMode -eq "antigravity")
             $m.DefDeepseek.Checked = ($Config.BubbleMode -eq "deepseek")
             $m.DefQuote.Checked    = ($Config.BubbleMode -eq "quote")
             Sync-QuotaStampStyleMenuChecks
@@ -4544,6 +4646,9 @@ $script:lastQuotaObject    = $null
 $script:showProResetRow      = $false
 $script:resetCardCount     = $null
 $script:refreshingUntil    = [DateTime]::MinValue
+$script:lastAgQuotaObject  = $null
+$script:agRefreshingUntil  = [DateTime]::MinValue
+$script:agSelectedPoolId   = $null
 
 function Format-ResetCountdown([long]$resetsAtEpoch) {
     if ($resetsAtEpoch -le 0) { return "实时同步中" }
@@ -4629,12 +4734,22 @@ function Update-QuotaColors {
 function Apply-QuotaObject($qObj) {
     if (-not $qObj) { return }
     $script:refreshingUntil = [DateTime]::MinValue
-    Set-RefreshButtonBusy $RefreshQuotaBtn $false
+    if ($script:currentBubblePanel -ne "antigravity") {
+        Set-RefreshButtonBusy $RefreshQuotaBtn $false
+    }
     if ($qObj.ok -eq $false) {
-        if ($script:showProResetRow) { $QuotaResetNotice.Text = "请求失败" } elseif ($ShortReset) { $ShortReset.Text = "请求失败" }
+        if ($script:currentBubblePanel -ne "antigravity") {
+            if ($script:showProResetRow) { $QuotaResetNotice.Text = "请求失败" } elseif ($ShortReset) { $ShortReset.Text = "请求失败" }
+        }
         return
     }
     $script:lastQuotaObject = $qObj
+    if ($script:currentBubblePanel -eq "antigravity") { return }
+    Render-CodexQuotaObject $qObj
+}
+
+function Render-CodexQuotaObject($qObj) {
+    if (-not $qObj -or $qObj.ok -eq $false) { return }
     try {
         $label = if ($qObj.planLabel) { [string]$qObj.planLabel } else { "" }
         if ($label -and $label -ne "离线快照") {
@@ -4785,9 +4900,231 @@ function Request-QuotaRefresh {
 function Update-QuotaRefreshTimeout([DateTime]$now) {
     if ($script:refreshingUntil -eq [DateTime]::MinValue -or $now -lt $script:refreshingUntil) { return }
     $script:refreshingUntil = [DateTime]::MinValue
+    if ($script:currentBubblePanel -eq "antigravity") { return }
     Set-RefreshButtonBusy $RefreshQuotaBtn $false
     if ($script:lastQuotaObject) {
         Apply-QuotaObject $script:lastQuotaObject
+        $QuotaResetNotice.Text = "刷新超时"
+    } elseif ($ShortReset) {
+        $ShortReset.Text = "刷新超时"
+    }
+}
+
+function Format-AntigravityQuotaTooltip($qObj, $selectedPool) {
+    if (-not $qObj -or $qObj.ok -eq $false) {
+        $err = if ($qObj -and $qObj.error) { [string]$qObj.error } else { "未检测到运行中的 Antigravity IDE / Language Server" }
+        return "Antigravity 额度未连接`n$err"
+    }
+    $lines = @()
+    $hdr = "Antigravity"
+    if ($qObj.planLabel) { $hdr += " · $($qObj.planLabel)" }
+    if ($qObj.userInfo -and $qObj.userInfo.email) { $hdr += " ($($qObj.userInfo.email))" }
+    $lines += $hdr
+    if ($qObj.activeModel -and $qObj.activeModel.shortLabel) {
+        $lines += "当前模型: $($qObj.activeModel.shortLabel)"
+    }
+    if ($qObj.pools) {
+        foreach ($p in $qObj.pools) {
+            if (-not $p.hasData) { continue }
+            $mark = if ($selectedPool -and $p.id -eq $selectedPool.id) { "▶ " } else { "  " }
+            $p5 = if ($p.fiveHour) { "$([int][Math]::Round([double]$p.fiveHour.remainingPercent))% ($($p.fiveHour.resetText))" } else { "—" }
+            $pw = if ($p.weekly) { "$([int][Math]::Round([double]$p.weekly.remainingPercent))% ($($p.weekly.resetText))" } else { "—" }
+            $lines += "${mark}$($p.label): 5h $p5 | 周 $pw"
+        }
+    }
+    if ($qObj.credits -and $qObj.credits.promptCredits) {
+        $pc = $qObj.credits.promptCredits
+        $lines += if ($pc.monthly) { "Prompt Credits: $($pc.available)/$($pc.monthly)" } else { "Prompt Credits: $($pc.available)" }
+    }
+    if ($qObj.pools -and @($qObj.pools | Where-Object { $_.hasData }).Count -gt 1) {
+        $lines += "点击右侧标签可切换模型池"
+    }
+    return ($lines -join "`n")
+}
+
+function Apply-AntigravityQuotaObject($qObj) {
+    if (-not $qObj) { return }
+    $script:agRefreshingUntil = [DateTime]::MinValue
+    if ($script:currentBubblePanel -eq "antigravity") {
+        Set-RefreshButtonBusy $RefreshQuotaBtn $false
+    }
+    $script:lastAgQuotaObject = $qObj
+    if ($script:currentBubblePanel -ne "antigravity") { return }
+    Render-AntigravityQuotaObject $qObj
+}
+
+function Render-AntigravityQuotaObject($qObj) {
+    if (-not $qObj) { return }
+
+    try {
+        $QuotaHeader.Text = "Antigravity 额度"
+        $QuotaSourceIcon.Source = if ($script:AgentIcons["antigravity"]) { $script:AgentIcons["antigravity"] } else { $script:AgentIcons["codex"] }
+        $script:showProResetRow = $false
+        $script:resetCardCount = $null
+        $ShortTrack.Visibility = [System.Windows.Visibility]::Visible
+        $ShortReset.Visibility = [System.Windows.Visibility]::Visible
+        $QuotaShortCaption.Visibility = [System.Windows.Visibility]::Collapsed
+        $ShortPercent.Visibility = [System.Windows.Visibility]::Visible
+        $QuotaResetClock.Visibility = [System.Windows.Visibility]::Collapsed
+        foreach ($column in @($ShortStubValueColumn, $WeekStubValueColumn)) {
+            $column.ClearValue([System.Windows.Controls.ColumnDefinition]::SharedSizeGroupProperty)
+        }
+        $ShortLabel.Text = "5 小时"
+        $WeekLabel.Text = "每周"
+
+        if ($qObj.ok -eq $false) {
+            $script:lastShortRemaining = $null
+            $script:lastWeekRemaining = $null
+            $QuotaPlanText.Text = if ($qObj.planLabel) { [string]$qObj.planLabel } else { "" }
+            $QuotaPlanBadge.Visibility = if ($QuotaPlanText.Text) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
+            $QuotaPlanBadge.Cursor = $null
+            $QuotaResetNotice.Text = "未连接"
+            $ShortReset.Text = "未检测到 Antigravity"
+            $WeekReset.Text = "请打开 IDE 后刷新"
+            $tip = Format-AntigravityQuotaTooltip $qObj $null
+            $QuotaPanel.ToolTip = $tip
+            $QuotaPlanBadge.ToolTip = $tip
+            Update-QuotaColors
+            return
+        }
+
+        $pools = @($qObj.pools | Where-Object { $_.hasData })
+        $selectedPool = $null
+        if ($script:agSelectedPoolId) {
+            $selectedPool = $pools | Where-Object { $_.id -eq $script:agSelectedPoolId } | Select-Object -First 1
+        }
+        if (-not $selectedPool -and $qObj.activePoolId) {
+            $selectedPool = $pools | Where-Object { $_.id -eq $qObj.activePoolId } | Select-Object -First 1
+        }
+        if (-not $selectedPool -and $pools.Count -gt 0) {
+            $selectedPool = $pools[0]
+        }
+        if ($selectedPool) { $script:agSelectedPoolId = [string]$selectedPool.id }
+
+        $badgeLabel = if ($selectedPool -and $selectedPool.shortLabel) {
+            [string]$selectedPool.shortLabel
+        } elseif ($qObj.planLabel) {
+            [string]$qObj.planLabel
+        } else {
+            ""
+        }
+        if ($badgeLabel) {
+            $QuotaPlanText.Text = $badgeLabel
+            $QuotaPlanBadge.Visibility = [System.Windows.Visibility]::Visible
+            $QuotaPlanBadge.Cursor = if ($pools.Count -gt 1) { [System.Windows.Input.Cursors]::Hand } else { $null }
+        } else {
+            $QuotaPlanText.Text = ""
+            $QuotaPlanBadge.Visibility = [System.Windows.Visibility]::Collapsed
+            $QuotaPlanBadge.Cursor = $null
+        }
+
+        $QuotaResetNotice.Text = ""
+        if ($qObj.observedAt) {
+            try {
+                $obs = if ([string]$qObj.observedAt -match '^\d+(\.\d+)?$') {
+                    [DateTimeOffset]::FromUnixTimeMilliseconds([long][double]$qObj.observedAt)
+                } else {
+                    [DateTimeOffset]::Parse([string]$qObj.observedAt)
+                }
+                $ageMin = ([DateTimeOffset]::UtcNow - $obs).TotalMinutes
+                if ($ageMin -lt 1.5) {
+                    $QuotaResetNotice.Text = "刚刚更新"
+                } elseif ($ageMin -lt 60) {
+                    $QuotaResetNotice.Text = "$([int][Math]::Round($ageMin)) 分钟前"
+                } else {
+                    $QuotaResetNotice.Text = $obs.LocalDateTime.ToString("HH:mm") + " 同步"
+                }
+            } catch {
+                $QuotaResetNotice.Text = ""
+            }
+        }
+
+        $nowEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $script:lastShortRemaining = $null
+        $script:lastWeekRemaining = $null
+        $ShortReset.Text = "未提供"
+        $WeekReset.Text = "未提供"
+
+        if ($selectedPool -and $selectedPool.weekly) {
+            $wk = $selectedPool.weekly
+            $wReset = if ($null -ne $wk.resetsAt) { [long]$wk.resetsAt } else { 0 }
+            if ($wReset -gt 0 -and $nowEpoch -ge $wReset) {
+                $script:lastWeekRemaining = 100
+                $WeekReset.Text = "已重置"
+            } else {
+                $script:lastWeekRemaining = [int][Math]::Round([double]$wk.remainingPercent)
+                $WeekReset.Text = if ($wReset -gt 0) { Format-ResetCountdown $wReset } else { "实时同步中" }
+            }
+        }
+
+        if ($selectedPool -and $selectedPool.fiveHour) {
+            $fh = $selectedPool.fiveHour
+            $fReset = if ($null -ne $fh.resetsAt) { [long]$fh.resetsAt } else { 0 }
+            if ($fReset -gt 0 -and $nowEpoch -ge $fReset) {
+                $script:lastShortRemaining = 100
+                $ShortReset.Text = "已重置"
+            } else {
+                $script:lastShortRemaining = [int][Math]::Round([double]$fh.remainingPercent)
+                if ($fReset -gt 0) {
+                    $ShortReset.Text = Format-ResetCountdown $fReset
+                } elseif ($null -ne $script:lastWeekRemaining -and $script:lastWeekRemaining -le 0) {
+                    $ShortReset.Text = "周额已满"
+                } else {
+                    $ShortReset.Text = "实时同步中"
+                }
+            }
+        }
+
+        $tip = Format-AntigravityQuotaTooltip $qObj $selectedPool
+        $QuotaPanel.ToolTip = $tip
+        $QuotaPlanBadge.ToolTip = $tip
+        Update-QuotaColors
+    } catch {
+        Log-Throttled "AgQuotaApply" "Failed to apply Antigravity quota object: $($_.Exception.GetType().Name) - $($_.Exception.Message)" 30
+    }
+}
+
+function Read-InitialAntigravityQuotaSnapshot {
+    if (Test-Path $RuntimeAntigravityQuotaPath) {
+        try {
+            $raw = Get-Content $RuntimeAntigravityQuotaPath -Raw -Encoding UTF8 -ErrorAction Stop
+            $q = $raw | ConvertFrom-Json -ErrorAction Stop
+            if ($q) {
+                Apply-AntigravityQuotaObject $q
+            }
+        } catch {
+            Log-Throttled "ReadAgQuotaSnapshot" "读取初始 Antigravity 额度快照失败：$($_.Exception.Message)" 30
+        }
+    }
+}
+
+function Request-AntigravityQuotaRefresh {
+    $now = [DateTime]::UtcNow
+    if ($script:agRefreshingUntil -gt $now) { return }
+    try {
+        [System.IO.File]::WriteAllText($RefreshAntigravityQuotaFlagPath, ([DateTimeOffset]::new($now)).ToUnixTimeMilliseconds().ToString(), [System.Text.Encoding]::UTF8)
+        $script:agRefreshingUntil = $now.AddSeconds(14.0)
+        if ($script:currentBubblePanel -eq "antigravity") {
+            Set-RefreshButtonBusy $RefreshQuotaBtn $true
+            $QuotaResetNotice.Text = "刷新中..."
+        }
+    } catch {
+        Log-Throttled "AgQuotaRefresh" "写入 Antigravity 额度刷新标记失败：$($_.Exception.Message)" 30
+        $script:agRefreshingUntil = [DateTime]::MinValue
+        if ($script:currentBubblePanel -eq "antigravity") {
+            Set-RefreshButtonBusy $RefreshQuotaBtn $false
+            $QuotaResetNotice.Text = "请求失败"
+        }
+    }
+}
+
+function Update-AntigravityQuotaRefreshTimeout([DateTime]$now) {
+    if ($script:agRefreshingUntil -eq [DateTime]::MinValue -or $now -lt $script:agRefreshingUntil) { return }
+    $script:agRefreshingUntil = [DateTime]::MinValue
+    if ($script:currentBubblePanel -ne "antigravity") { return }
+    Set-RefreshButtonBusy $RefreshQuotaBtn $false
+    if ($script:lastAgQuotaObject) {
+        Apply-AntigravityQuotaObject $script:lastAgQuotaObject
         $QuotaResetNotice.Text = "刷新超时"
     } elseif ($ShortReset) {
         $ShortReset.Text = "刷新超时"
@@ -5734,6 +6071,71 @@ function Sync-CharacterMenuChecks {
     }
 }
 
+function Get-DefaultDoubleClickQuotaMode {
+    $dbl = [string]$Config.DoubleClickQuotaMode
+    if ($dbl -in @("quota", "antigravity", "deepseek")) { return $dbl }
+    $bm = [string]$Config.BubbleMode
+    if ($bm -in @("quota", "antigravity", "deepseek")) { return $bm }
+    return "quota"
+}
+
+function Sync-DefaultQuotaMenuChecks {
+    $curDef = Get-DefaultDoubleClickQuotaMode
+    foreach ($item in @($script:WpfShowQuotaItem, $script:WpfShowAgQuotaItem, $script:WpfShowDeepSeekItem)) {
+        if ($null -eq $item) { continue }
+        $item.IsCheckable = $false
+        $isDefault = ([string]$item.Tag -eq $curDef)
+        $item.IsChecked = $isDefault
+        $item.ToolTip = if ($isDefault) {
+            "左键：查看并刷新 · 右键：设为双击默认展示（当前默认）"
+        } else {
+            "左键：查看并刷新 · 右键：设为双击默认展示"
+        }
+    }
+    if ($Window -and $Window.ContextMenu) {
+        foreach ($item in $Window.ContextMenu.Items) {
+            if ($item -is [System.Windows.Controls.MenuItem] -and [string]$item.Tag -eq "BubbleDefaultMenu") {
+                foreach ($choice in $item.Items) {
+                    $choice.IsChecked = ([string]$choice.Tag -eq [string]$Config.BubbleMode)
+                }
+            }
+        }
+    }
+    if ($script:TrayMenu -and $script:TrayMenu.Tag) {
+        $m = $script:TrayMenu.Tag
+        if ($m.DefQuota)       { $m.DefQuota.Checked       = ($Config.BubbleMode -eq "quota") }
+        if ($m.DefAntigravity) { $m.DefAntigravity.Checked = ($Config.BubbleMode -eq "antigravity") }
+        if ($m.DefDeepseek)    { $m.DefDeepseek.Checked    = ($Config.BubbleMode -eq "deepseek") }
+        if ($m.DefQuote)       { $m.DefQuote.Checked       = ($Config.BubbleMode -eq "quote") }
+    }
+}
+
+function Set-DefaultDoubleClickQuotaMode([string]$Mode, [switch]$Preview) {
+    $norm = if ($Mode -in @("quota", "antigravity", "deepseek")) { $Mode } else { "quota" }
+    $Config.DoubleClickQuotaMode = $norm
+    if ($Config.BubbleMode -ne "quote") {
+        $Config.BubbleMode = $norm
+    }
+    Save-Config
+    Sync-DefaultQuotaMenuChecks
+    if ($Preview) {
+        Play-ReleaseSound
+        $busy = [bool]$script:agentBusy -or [bool](Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)
+        if (-not $busy) {
+            $script:manualBubbleHidden = $false
+            Set-ActiveBubblePanel $norm
+            if ($norm -eq "deepseek") {
+                Request-BalanceRefresh
+            } elseif ($norm -eq "antigravity") {
+                Request-AntigravityQuotaRefresh
+            } else {
+                Request-QuotaRefresh
+            }
+            Show-Bubble 5.5
+        }
+    }
+}
+
 function Sync-QuotaStampStyleMenuChecks {
     $style = if ([string]$Config.QuotaStampStyle -eq "lineart") { "lineart" } else { "embossed" }
     if ($script:TrayMenu -and $script:TrayMenu.Tag) {
@@ -5912,20 +6314,46 @@ function Build-ContextMenu {
     [void]$cm.Items.Add($miPoseHeader)
     [void]$cm.Items.Add((New-Object System.Windows.Controls.Separator))
 
-    # 2. Quick Actions
+    # 2. Quick Actions (Left-click: inspect & refresh; Right-click: set default double-click quota)
     $miShowQuota = New-Object System.Windows.Controls.MenuItem
     $miShowQuota.Header = "查看并刷新 Codex 额度"
+    $miShowQuota.Tag = "quota"
     $miShowQuota.Add_Click({
         Start-UserBubbleInspection "quota"
     })
+    $script:WpfShowQuotaItem = $miShowQuota
     [void]$cm.Items.Add($miShowQuota)
+
+    $miShowAgQuota = New-Object System.Windows.Controls.MenuItem
+    $miShowAgQuota.Header = "查看并刷新 Antigravity 额度"
+    $miShowAgQuota.Tag = "antigravity"
+    $miShowAgQuota.Add_Click({
+        Start-UserBubbleInspection "antigravity"
+    })
+    $script:WpfShowAgQuotaItem = $miShowAgQuota
+    [void]$cm.Items.Add($miShowAgQuota)
 
     $miShowDeepSeek = New-Object System.Windows.Controls.MenuItem
     $miShowDeepSeek.Header = "查看并刷新 DeepSeek 余额"
+    $miShowDeepSeek.Tag = "deepseek"
     $miShowDeepSeek.Add_Click({
         Start-UserBubbleInspection "deepseek"
     })
+    $script:WpfShowDeepSeekItem = $miShowDeepSeek
     [void]$cm.Items.Add($miShowDeepSeek)
+
+    foreach ($qItem in @($miShowQuota, $miShowAgQuota, $miShowDeepSeek)) {
+        $qItem.IsCheckable = $false
+        $qItem.Add_PreviewMouseRightButtonDown({
+            param($sender, $e)
+            $e.Handled = $true
+        })
+        $qItem.Add_PreviewMouseRightButtonUp({
+            param($sender, $e)
+            $e.Handled = $true
+            Set-DefaultDoubleClickQuotaMode ([string]$sender.Tag) -Preview
+        })
+    }
 
     $miSayQuote = New-Object System.Windows.Controls.MenuItem
     $miSayQuote.Header = "随机台词"
@@ -5943,6 +6371,7 @@ function Build-ContextMenu {
     $miBubbleDefault.Visibility = if ($script:NotifyIcon) { 'Collapsed' } else { 'Visible' }
     foreach ($mOpt in @(
         @{ Key="quota"; Label="Codex 剩余额度" },
+        @{ Key="antigravity"; Label="Antigravity 剩余额度" },
         @{ Key="deepseek"; Label="DeepSeek 官方余额" },
         @{ Key="quote"; Label="角色闲聊语录" }
     )) {
@@ -5954,13 +6383,19 @@ function Build-ContextMenu {
         $bOptItem.Add_Click({
             param($sender, $e)
             $Config.BubbleMode = [string]$sender.Tag
+            if ($Config.BubbleMode -in @("quota", "antigravity", "deepseek")) {
+                $Config.DoubleClickQuotaMode = $Config.BubbleMode
+            }
             Save-Config
+            Sync-DefaultQuotaMenuChecks
             if (-not $script:agentBusy -and -not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) {
                 Set-ActiveBubblePanel $Config.BubbleMode
                 if ($Config.BubbleMode -eq "quote") {
                     $QuoteText.Text = Get-RandomCharacterQuote $Config.Character
                 } elseif ($Config.BubbleMode -eq "deepseek") {
                     Request-BalanceRefresh
+                } elseif ($Config.BubbleMode -eq "antigravity") {
+                    Request-AntigravityQuotaRefresh
                 } else {
                     Request-QuotaRefresh
                 }
@@ -6381,6 +6816,7 @@ function Build-ContextMenu {
         }
         Sync-WpfTaskCompleteMenu
         Sync-CharacterMenuChecks
+        Sync-DefaultQuotaMenuChecks
     })
     $cm.Add_Closed({ Save-PendingSliderConfig })
 
@@ -6416,6 +6852,7 @@ function Build-ContextMenu {
         @{ Item = $miCharHeader; Data = 'M 10,2 A 3.2,3.2 0 1 1 9.99,2 M 3,17 C 3,10 17,10 17,17' }
         @{ Item = $miPoseHeader; Data = 'M 8,2 Q 9,7 14,8 Q 9,9 8,14 Q 7,9 2,8 Q 7,7 8,2 M 15,11 V 17 M 12,14 H 18' }
         @{ Item = $miShowQuota; Data = 'M 3,15 A 8,8 0 1 1 17,15 H 3 M 9,12 L 13,8' }
+        @{ Item = $miShowAgQuota; Data = 'M 10,2 L 12.2,7.8 L 18,10 L 12.2,12.2 L 10,18 L 7.8,12.2 L 2,10 L 7.8,7.8 Z' }
         @{ Item = $miShowDeepSeek; Data = 'M 16,6 H 4 Q 2,6 2,8 V 15 Q 2,17 4,17 H 16 Q 18,17 18,15 V 8 Q 18,6 16,6 M 3,6 L 14,3 Q 16,3 16,6 M 18,10 H 13 A 1.5,1.5 0 0 0 13,13 H 18' }
         @{ Item = $miSayQuote; Data = 'M 5,14 L 3,17 V 12 A 7,7 0 1 1 9,16 Q 7,16 5,14 Z M 6,9 H 14 M 6,12 H 11' }
         @{ Item = $miBubbleDefault; Data = 'M 5,15 L 3,17 V 12 A 7,7 0 1 1 9,16 Q 7,16 5,15 Z M 6,9 H 13 M 8,7 V 11' }
@@ -6443,10 +6880,11 @@ function Build-ContextMenu {
         $row.Item.Icon = $icon
         $row.Item.MinHeight = 32
     }
-    foreach ($item in @($miShowQuota, $miShowDeepSeek, $miSayQuote)) {
+    foreach ($item in @($miShowQuota, $miShowAgQuota, $miShowDeepSeek, $miSayQuote)) {
         $item.SetResourceReference([System.Windows.Controls.Control]::BackgroundProperty, 'MenuQuickBrush')
     }
 
+    Sync-DefaultQuotaMenuChecks
     $Window.ContextMenu = $cm
 }
 
@@ -6473,6 +6911,9 @@ $script:mouseDownScreen   = New-Object System.Windows.Point(0, 0)
 $script:winStartLeft          = 0.0
 $script:winStartTop           = 0.0
 $script:releasingPetMouseUp   = $false
+$script:petClickPendingDouble = $false
+$script:lastPetClickUpUtc     = [DateTime]::MinValue
+$script:lastPetClickScreenPt  = New-Object System.Windows.Point(-9999, -9999)
 
 $PetImage.Add_MouseLeftButtonDown({
     param($s, $e)
@@ -6483,6 +6924,15 @@ $PetImage.Add_MouseLeftButtonDown({
     $script:dpiX = if ($source -and $source.CompositionTarget) { $source.CompositionTarget.TransformToDevice.M11 } else { 1.0 }
     $script:dpiY = if ($source -and $source.CompositionTarget) { $source.CompositionTarget.TransformToDevice.M22 } else { 1.0 }
     $script:mouseDownScreen = $PetImage.PointToScreen($e.GetPosition($PetImage))
+    $dblMs = [System.Windows.Forms.SystemInformation]::DoubleClickTime
+    if ($dblMs -le 0) { $dblMs = 500 }
+    $isDbl = ($e.ClickCount -ge 2) -or (
+        $script:lastPetClickUpUtc -gt [DateTime]::MinValue -and
+        (([DateTime]::UtcNow - $script:lastPetClickUpUtc).TotalMilliseconds -le $dblMs) -and
+        ([Math]::Abs(($script:mouseDownScreen.X - $script:lastPetClickScreenPt.X) / $script:dpiX) -le 6.0) -and
+        ([Math]::Abs(($script:mouseDownScreen.Y - $script:lastPetClickScreenPt.Y) / $script:dpiY) -le 6.0)
+    )
+    $script:petClickPendingDouble = [bool]$isDbl
     $script:winStartLeft = $Window.Left
     $script:winStartTop  = $Window.Top
     [void]$PetImage.CaptureMouse()
@@ -6499,6 +6949,8 @@ $PetImage.Add_MouseMove({
         $dy = ($curScreen.Y - $script:mouseDownScreen.Y) / $script:dpiY
         if ((-not $script:isDragging) -and ([Math]::Abs($dx) -gt 5 -or [Math]::Abs($dy) -gt 5)) {
             $script:isDragging = $true
+            $script:petClickPendingDouble = $false
+            $script:lastPetClickUpUtc = [DateTime]::MinValue
             Close-HoverDetailCard
         }
         if ($script:isDragging) {
@@ -6521,7 +6973,9 @@ function Release-PetMouseCapture {
 $PetImage.Add_MouseLeftButtonUp({
     param($s, $e)
     $wasDragging = [bool]$script:isDragging
+    $isDoubleClick = [bool]$script:petClickPendingDouble
     $script:isDragging = $false
+    $script:petClickPendingDouble = $false
     $script:releasingPetMouseUp = $true
     try {
         Release-PetMouseCapture
@@ -6529,19 +6983,37 @@ $PetImage.Add_MouseLeftButtonUp({
         $script:releasingPetMouseUp = $false
     }
     if ($wasDragging) {
+        $script:lastPetClickUpUtc = [DateTime]::MinValue
         Clamp-CharacterWindowPosition
         $Config.Left = [Math]::Round($Window.Left)
         $Config.Top  = [Math]::Round($Window.Top)
         Save-Config
         Update-Facing
         Trigger-PetBounce
+    } elseif ($isDoubleClick) {
+        $script:lastPetClickUpUtc = [DateTime]::MinValue
+        $script:manualBubbleHidden = $false
+        Trigger-PetBounce
+        Play-ReleaseSound
+        $script:happyUntil = [DateTime]::UtcNow.AddSeconds(1.8)
+        if ($script:agentBusy -and $script:lastAgentState -in @("waiting", "approval")) {
+            Stop-UserBubbleInspection
+            Set-ActiveBubblePanel "work"
+            Show-Bubble 0
+        } else {
+            if (-not $script:agentBusy) { Set-PetSprite "happy" }
+            $dblMode = Get-DefaultDoubleClickQuotaMode
+            Start-UserBubbleInspection $dblMode
+        }
     } else {
+        $script:lastPetClickUpUtc = [DateTime]::UtcNow
+        $script:lastPetClickScreenPt = $script:mouseDownScreen
         Stop-UserBubbleInspection
         $script:manualBubbleHidden = $false
         Trigger-PetBounce
         Play-ReleaseSound
         $script:happyUntil = [DateTime]::UtcNow.AddSeconds(1.8)
-        $defMode = if ($Config.BubbleMode -in @("quota","deepseek","quote")) { $Config.BubbleMode } else { "quota" }
+        $defMode = if ($Config.BubbleMode -in @("quota","antigravity","deepseek","quote")) { $Config.BubbleMode } else { "quota" }
         if ($script:agentBusy -and $script:lastAgentState -in @("waiting", "approval")) {
             Set-ActiveBubblePanel "work"
             Show-Bubble 0
@@ -6552,6 +7024,8 @@ $PetImage.Add_MouseLeftButtonUp({
                 $QuoteText.Text = Get-RandomCharacterQuote $Config.Character
             } elseif ($defMode -eq "deepseek") {
                 Request-BalanceRefresh
+            } elseif ($defMode -eq "antigravity") {
+                Request-AntigravityQuotaRefresh
             } else {
                 Request-QuotaRefresh
             }
@@ -6564,6 +7038,8 @@ $PetImage.Add_MouseLeftButtonUp({
                     $QuoteText.Text = Get-RandomCharacterQuote $Config.Character
                 } elseif ($defMode -eq "deepseek") {
                     Request-BalanceRefresh
+                } elseif ($defMode -eq "antigravity") {
+                    Request-AntigravityQuotaRefresh
                 } else {
                     Request-QuotaRefresh
                 }
@@ -6585,7 +7061,7 @@ $PetImage.Add_LostMouseCapture({
     }
 })
 
-# Clicking speech bubble blank area cycles: quota -> deepseek -> quote -> quota without modifying $Config.BubbleMode
+# Clicking speech bubble blank area cycles: quota -> deepseek -> antigravity -> quote -> quota without modifying $Config.BubbleMode
 $Bubble.Add_MouseLeftButtonUp({
     param($s, $e)
     # Only background surfaces cycle panels. Text and button templates are separate targets.
@@ -6603,12 +7079,14 @@ $Bubble.Add_MouseLeftButtonUp({
     $nextMode = if ($cur -eq "quota") {
         "deepseek"
     } elseif ($cur -eq "deepseek") {
+        "antigravity"
+    } elseif ($cur -eq "antigravity") {
         "quote"
     } else {
         "quota"
     }
 
-    if (($script:agentBusy -or $script:userInspectPanel) -and $nextMode -in @("quota", "deepseek")) {
+    if (($script:agentBusy -or $script:userInspectPanel) -and $nextMode -in @("quota", "antigravity", "deepseek")) {
         Start-UserBubbleInspection $nextMode
         $e.Handled = $true
         return
@@ -6621,6 +7099,8 @@ $Bubble.Add_MouseLeftButtonUp({
     $script:manualBubbleHidden = $false
     if ($nextMode -eq "deepseek") {
         Request-BalanceRefresh
+    } elseif ($nextMode -eq "antigravity") {
+        Request-AntigravityQuotaRefresh
     } else {
         Request-QuotaRefresh
     }
@@ -6648,7 +7128,27 @@ if ($RefreshQuotaBtn) {
     $RefreshQuotaBtn.Add_Click({
         param($s, $e)
         $e.Handled = $true
-        Start-UserBubbleInspection "quota"
+        if ($script:currentBubblePanel -eq "antigravity") {
+            Start-UserBubbleInspection "antigravity"
+        } else {
+            Start-UserBubbleInspection "quota"
+        }
+    })
+}
+if ($QuotaPlanBadge) {
+    $QuotaPlanBadge.Add_MouseLeftButtonUp({
+        param($s, $e)
+        if ($script:currentBubblePanel -ne "antigravity" -or -not $script:lastAgQuotaObject -or -not $script:lastAgQuotaObject.pools) { return }
+        $pools = @($script:lastAgQuotaObject.pools | Where-Object { $_.hasData })
+        if ($pools.Count -le 1) { return }
+        $idx = -1
+        for ($i = 0; $i -lt $pools.Count; $i++) {
+            if ($pools[$i].id -eq $script:agSelectedPoolId) { $idx = $i; break }
+        }
+        $nextPool = $pools[($idx + 1) % $pools.Count]
+        $script:agSelectedPoolId = [string]$nextPool.id
+        Render-AntigravityQuotaObject $script:lastAgQuotaObject
+        $e.Handled = $true
     })
 }
 
@@ -7521,8 +8021,9 @@ function Apply-AgentStatus($stObj, [DateTime]$UtcNow = [DateTime]::UtcNow) {
     Set-PetSprite $spriteState
 }
 
-$script:lastStatusMtime = [DateTime]::MinValue
-$script:lastQuotaMtime  = [DateTime]::MinValue
+$script:lastStatusMtime  = [DateTime]::MinValue
+$script:lastQuotaMtime   = [DateTime]::MinValue
+$script:lastAgQuotaMtime = [DateTime]::MinValue
 
 function Poll-AgentMonitor {
     # 0. Watchdog: ensure agent-monitor daemon is running
@@ -7549,6 +8050,23 @@ function Poll-AgentMonitor {
             }
         } catch {
             Log-Throttled "QuotaRead" "Failed to parse runtime-quota.json: $($_.Exception.Message)"
+        }
+    }
+
+    # 1.5. Watch runtime-antigravity-quota.json file modification
+    if (Test-Path $RuntimeAntigravityQuotaPath) {
+        try {
+            $item = Get-Item $RuntimeAntigravityQuotaPath -ErrorAction SilentlyContinue
+            if ($item -and $item.LastWriteTimeUtc -gt $script:lastAgQuotaMtime) {
+                $raw = Get-Content $RuntimeAntigravityQuotaPath -Raw -Encoding UTF8 -ErrorAction Stop
+                $aq = $raw | ConvertFrom-Json -ErrorAction Stop
+                if ($aq) {
+                    $script:lastAgQuotaMtime = $item.LastWriteTimeUtc
+                    Apply-AntigravityQuotaObject $aq
+                }
+            }
+        } catch {
+            Log-Throttled "AgQuotaRead" "Failed to parse runtime-antigravity-quota.json: $($_.Exception.Message)"
         }
     }
 
@@ -7823,10 +8341,14 @@ $Timer.Add_Tick({
     }
 
     # 4. Refresh quota reset countdown labels every ~15 seconds (respecting refresh window P2-2)
-    if (($script:tickCounter % 60) -eq 0 -and $script:lastQuotaObject -and $script:refreshingUntil -eq [DateTime]::MinValue) {
-        Apply-QuotaObject $script:lastQuotaObject
+    if (($script:tickCounter % 60) -eq 0 -and $script:currentBubblePanel -eq "quota" -and $script:lastQuotaObject -and $script:refreshingUntil -eq [DateTime]::MinValue) {
+        Render-CodexQuotaObject $script:lastQuotaObject
+    }
+    if (($script:tickCounter % 60) -eq 0 -and $script:currentBubblePanel -eq "antigravity" -and $script:lastAgQuotaObject -and $script:agRefreshingUntil -eq [DateTime]::MinValue) {
+        Render-AntigravityQuotaObject $script:lastAgQuotaObject
     }
     Update-QuotaRefreshTimeout $now
+    Update-AntigravityQuotaRefreshTimeout $now
 
     # P1-2: If agent is busy and user temporary view expired, restore work panel unless manually hidden
     if ($script:agentBusy -and (-not $script:manualBubbleHidden) -and $script:userInspectUntil -gt [DateTime]::MinValue -and $now -ge $script:userInspectUntil) {
@@ -7848,6 +8370,7 @@ Update-Theme
 $initPose = if ($Config.Pose -and $Config.Pose -ne "auto") { [string]$Config.Pose } else { "idle" }
 Set-PetSprite $initPose
 Read-InitialQuotaSnapshot
+Read-InitialAntigravityQuotaSnapshot
 Read-InitialBalanceSnapshot
 Build-ContextMenu
 Initialize-TrayIcon
@@ -7919,6 +8442,7 @@ $Window.Add_Closed({
     # Clean up temporary flag files & verified PID files (P0-1)
     try {
         if (Test-Path $RefreshFlagPath)        { Remove-Item -Path $RefreshFlagPath -Force -ErrorAction SilentlyContinue }
+        if (Test-Path $RefreshAntigravityQuotaFlagPath) { Remove-Item -Path $RefreshAntigravityQuotaFlagPath -Force -ErrorAction SilentlyContinue }
         if (Test-Path $RefreshBalanceFlagPath) { Remove-Item -Path $RefreshBalanceFlagPath -Force -ErrorAction SilentlyContinue }
     } catch {}
     try {
