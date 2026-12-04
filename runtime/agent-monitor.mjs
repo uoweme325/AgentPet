@@ -1035,7 +1035,7 @@ function queryCodexRateLimits(cliPath, timeoutMs = 12000) {
     send({
       id: 1,
       method: 'initialize',
-      params: { clientInfo: { name: 'agent_pet', title: 'AgentPet', version: '1.6.6' } }
+      params: { clientInfo: { name: 'agent_pet', title: 'AgentPet', version: '1.7.0' } }
     });
   });
 }
@@ -1409,6 +1409,42 @@ function isSameProjectMonitor(pid, expectedScriptPath) {
   }
 }
 
+function protobufBytesField(bytes, field) {
+  let offset = 0;
+  function readVarint() {
+    let value = 0;
+    for (let shift = 0; shift < 70 && offset < bytes.length; shift += 7) {
+      const byte = bytes[offset++];
+      value += (byte & 127) * 2 ** shift;
+      if (byte < 128) return value;
+    }
+    return NaN;
+  }
+  while (offset < bytes.length) {
+    const key = readVarint();
+    if (!Number.isSafeInteger(key) || key < 8) break;
+    switch (key % 8) {
+      case 0: readVarint(); break;
+      case 1: offset += 8; break;
+      case 5: offset += 4; break;
+      case 2: {
+        const length = readVarint();
+        const end = offset + length;
+        if (!Number.isSafeInteger(end) || end > bytes.length) return null;
+        if (Math.floor(key / 8) === field) return bytes.subarray(offset, end);
+        offset = end;
+        break;
+      }
+      default: return null;
+    }
+  }
+  return null;
+}
+
+function isAntigravityQuestionTool(name) {
+  return name === 'ask_question' || name === 'ask_user';
+}
+
 function parseAntigravityStep(row) {
   const metaStr = Buffer.from(row.metadata).toString('utf8');
   let toolName = null;
@@ -1457,7 +1493,16 @@ function parseAntigravityStep(row) {
   }
   const toolDetail = finalizeTaskDetail(detailParts.join('\n'));
 
-  return { toolName, toolSummary, toolDetail };
+  let isQuestion = false;
+  if (row.step_type === 132 && metaStr.includes('ask_')) {
+    // Native steps store the invoked tool in metadata field 4, subfield 2.
+    // A tool summary or argument may also mention a question tool by name.
+    const json = tryParseJsonObject(metaStr);
+    const call = json ? null : protobufBytesField(Buffer.from(row.metadata), 4);
+    const name = json?.toolName ?? (call && protobufBytesField(call, 2)?.toString('utf8'));
+    isQuestion = isAntigravityQuestionTool(name) || isAntigravityQuestionTool(metaStr);
+  }
+  return { toolName, toolSummary, toolDetail, isQuestion };
 }
 
 class AgentMonitor {
@@ -1484,6 +1529,7 @@ class AgentMonitor {
     this.antigravityTranscriptCandidates = null;
     this.antigravityDbCache = new Map();
     this.antigravityTranscriptCache = new Map();
+    this.antigravityQuestionTimes = new Map();
     this.dshStateCache = new Map();
     this.dshDiagnostics = new Set();
     this.dshLogDirCache = new Map();
@@ -2374,36 +2420,63 @@ class AgentMonitor {
   }
 
   emitFallbackQuota() {
-    // Fallback directly to latest official Codex rollout token_count log
+    // Fallback to recent official Codex rollout token_count logs (multi-session + codex bucket + event-time TTL)
     try {
-      const latest = this.findLatestCodexRollout(Date.now(), 7 * 24 * 3600 * 1000);
-      if (latest) {
-        const lines = this.readTailLines(latest.file, 65536);
+      const now = Date.now();
+      const maxAgeMs = 7 * 24 * 3600 * 1000;
+      const rollouts = this.findCodexRollouts(now, maxAgeMs);
+      if (!rollouts || rollouts.length === 0) return;
+
+      const pickCodexOfflineRateLimit = (payload) => {
+        const byId = payload?.rate_limits_by_limit_id || payload?.rateLimitsByLimitId;
+        if (byId && typeof byId === 'object') {
+          if (byId.codex) return byId.codex;
+          for (const [k, v] of Object.entries(byId)) {
+            if (String(k).toLowerCase() === 'codex' && v) return v;
+          }
+        }
+        const rl = payload?.rate_limits || payload?.rateLimits;
+        if (!rl || typeof rl !== 'object') return null;
+        const limitId = rl.limit_id ?? rl.limitId;
+        if (limitId !== undefined && limitId !== null && String(limitId).trim() !== '') {
+          return String(limitId).trim().toLowerCase() === 'codex' ? rl : null;
+        }
+        return (!byId || Object.keys(byId).length === 0) ? rl : null;
+      };
+
+      let best = null;
+      for (const candidate of rollouts) {
+        if (best && Number.isFinite(candidate.mtime) && candidate.mtime < best.observedAt) break;
+        const lines = this.readTailLines(candidate.file, 65536);
         for (let i = lines.length - 1; i >= 0; i--) {
           try {
             const e = JSON.parse(lines[i]);
-            if (e.payload?.type === 'token_count' && e.payload?.rate_limits) {
-              const rl = e.payload.rate_limits;
-              const planLabel = formatPlanLabel(rl.plan_type || rl.planType) || '离线快照';
-              const windows = parseQuotaWindows(rl, planLabel);
-              if (windows.length > 0) {
-                // File mtime may advance when unrelated events are appended after an account switch.
-                const eventTime = Date.parse(e.timestamp);
-                if (this.lastLiveQuotaAt && (!Number.isFinite(eventTime) || eventTime <= this.lastLiveQuotaAt)) return;
-                this.onChange({
-                  type: 'quota',
-                  ok: true,
-                  source: 'offline',
-                  planLabel,
-                  resetCardCount: null,
-                  observedAt: Number.isFinite(eventTime) ? eventTime : Math.round(Number(latest.mtime) || Date.now()),
-                  windows
-                });
-                return;
-              }
-            }
+            if (e.payload?.type !== 'token_count') continue;
+            const eventTime = Date.parse(e.timestamp);
+            if (!Number.isFinite(eventTime) || eventTime > now || now - eventTime > maxAgeMs
+              || eventTime <= this.lastLiveQuotaAt || (best && eventTime <= best.observedAt)) continue;
+
+            const rl = pickCodexOfflineRateLimit(e.payload);
+            if (!rl) continue;
+            const planLabel = formatPlanLabel(rl.plan_type || rl.planType) || '离线快照';
+            const windows = parseQuotaWindows(rl, planLabel);
+            if (windows.length === 0) continue;
+
+            best = {
+              type: 'quota',
+              ok: true,
+              source: 'offline',
+              planLabel,
+              resetCardCount: null,
+              observedAt: eventTime,
+              windows
+            };
           } catch {}
         }
+      }
+
+      if (best) {
+        this.onChange(best);
       }
     } catch {}
   }
@@ -2544,6 +2617,7 @@ class AgentMonitor {
       source: best?.source || '',
       rawId: best?.rawId || best?.sessionId || '',
       state: best?.state || '',
+      questionId: best?.questionId || '',
       task: best?.task || '',
       taskDetail: best?.taskDetail ?? null,
       sessionCount: best?.sessionCount || 0,
@@ -2585,6 +2659,7 @@ class AgentMonitor {
         source: best?.source || null,
         rawId: best?.rawId || best?.sessionId || null,
         state: best?.state || null,
+        ...(best?.questionId ? { questionId: best.questionId } : {}),
         stateText: stateText,
         task: best?.task || null,
         taskDetail: best?.taskDetail ?? null,
@@ -2636,44 +2711,65 @@ class AgentMonitor {
   checkAntigravity(now) {
     const tx = this.checkAntigravityTranscript(now) || null;
     const db = this.checkAntigravityDb(now) || null;
-    const txIdx = Number.isFinite(tx?.stepIdx) ? tx.stepIdx : -1;
-    const dbIdx = Number.isFinite(db?.stepIdx) ? db.stepIdx : -1;
     const normAgId = (id) => String(id || '').replace(/\.db$/i, '');
-    const normDbId = normAgId(db?.rawId);
-    const normTxId = normAgId(tx?.rawId);
-    const sameConversation = Boolean(normDbId && normTxId && normDbId === normTxId);
+    const normDbId = normAgId(db?.rawId || db?.sessionId);
+    const normTxId = normAgId(tx?.rawId || tx?.sessionId);
 
     const pickAgWinner = (d, t, isSame) => {
-      if (t && (t.state === 'waiting' || t.state === 'approval')) return t;
-      if (d && (d.state === 'waiting' || d.state === 'approval')) return d;
       const dIdx = Number.isFinite(d?.stepIdx) ? d.stepIdx : -1;
       const tIdx = Number.isFinite(t?.stepIdx) ? t.stepIdx : -1;
+      const tIsWait = Boolean(t && (t.state === 'waiting' || t.state === 'approval'));
+      const dIsWait = Boolean(d && (d.state === 'waiting' || d.state === 'approval'));
+      if (isSame && t?.toolFailed && tIdx >= 0 && tIdx >= dIdx) return t;
+      if (tIsWait) {
+        if (dIsWait && !isSame) return this.selectBest(t, d, now);
+        // AG-01: When the same conversation's DB already recorded the answer or moved to a later step,
+        // do not let a lagging transcript waiting record hold the conversation stuck in waiting.
+        const tQuestionIdx = t.questionStepIdx ?? tIdx + 1;
+        const dbSupersededWait = Boolean(
+          isSame && d && tIdx >= 0 &&
+          (dIdx > tQuestionIdx ||
+            (dIdx === tQuestionIdx && !dIsWait && (d.isQuestionStep || d.inFlight || d.at > t.at)))
+        );
+        if (dbSupersededWait) return d;
+        return t;
+      }
+      if (dIsWait) return d;
       if (t && t.inFlight && !d) return t;
       if (t && t.inFlight && isSame && tIdx >= dIdx - 1) return t;
       if (isSame) return d || t;
       return this.selectBest(d, t, now);
     };
 
-    const primary = pickAgWinner(db, tx, sameConversation);
-    if (!primary) return null;
-
     // Merge sessions across DB and Transcript per normalized conversation ID so parallel AG sessions & DB-lag checks stay accurate
     const dbByConv = new Map();
     for (const s of (Array.isArray(db?.sessions) ? db.sessions : (db ? [db] : []))) {
       const k = normAgId(s.rawId || s.sessionId);
-      if (k) dbByConv.set(k, s);
+      if (k) dbByConv.set(k, k === normDbId ? db : s);
     }
     const txByConv = new Map();
     for (const s of (Array.isArray(tx?.sessions) ? tx.sessions : (tx ? [tx] : []))) {
       const k = normAgId(s.rawId || s.sessionId);
-      if (k) txByConv.set(k, s);
+      if (k) txByConv.set(k, k === normTxId ? tx : s);
     }
 
     const mergedKeys = new Set([...dbByConv.keys(), ...txByConv.keys()]);
     const mergedSessions = [];
+    let primary = pickAgWinner(normDbId ? null : db, normTxId ? null : tx, false);
+    let latestQuestion = null;
+    let latestQuestionAt = -Infinity;
+    const questionTimes = new Map();
+    const dbDir = this.paths.antigravityDb || path.join(os.homedir(), '.gemini', 'antigravity', 'conversations');
+
     for (const k of mergedKeys) {
       const dSess = dbByConv.get(k) || null;
       let tSess = txByConv.get(k) || null;
+      if (!dSess && tSess?.state === 'waiting') {
+        const failedDb = this.antigravityDbCache.get(path.join(dbDir, k + '.db'))?.state;
+        const waitingStep = tSess.questionStepIdx ?? (tSess.stepIdx + 1);
+        // A failed DB step still closes its question after the failure is too old to display.
+        if (failedDb?.toolFailed && failedDb.stepIdx === waitingStep) continue;
+      }
       if (tSess && dSess && tSess.completion?.eligibleForAntigravityFinalReply) {
         const dIdx = Number.isFinite(dSess.stepIdx) ? dSess.stepIdx : -1;
         const tIdx = Number.isFinite(tSess.stepIdx) ? tSess.stepIdx : -1;
@@ -2695,6 +2791,18 @@ class AgentMonitor {
       }
       const winner = pickAgWinner(dSess, tSess, Boolean(dSess && tSess));
       if (winner) {
+        primary = this.selectBest(primary, winner, now);
+        const questionStep = winner.questionStepIdx ?? winner.stepIdx;
+        if (winner.state === 'waiting' && Number.isSafeInteger(questionStep) && questionStep >= 0) {
+          const questionId = k + ':' + questionStep;
+          // The same question can refresh or switch sources without becoming a new question.
+          const questionAt = this.antigravityQuestionTimes.get(questionId) ?? winner.at;
+          questionTimes.set(questionId, questionAt);
+          if (questionAt > latestQuestionAt) {
+            latestQuestionAt = questionAt;
+            latestQuestion = { ...winner, questionId };
+          }
+        }
         // Carry validated transcript final-reply completion metadata even when same-conversation DB step_15 is selected as display winner
         let mergedCompletion = winner.completion || null;
         if (dSess && tSess && winner === dSess && tSess.completion?.eligibleForAntigravityFinalReply) {
@@ -2702,7 +2810,7 @@ class AgentMonitor {
         }
         const sessRaw = winner.rawId || k;
         mergedSessions.push(finalizeSessionCompletion({
-          sessionId: winner.sessionId || sessRaw,
+          sessionId: truncate(winner.task || winner.sessionId, 36) || winner.sessionId || sessRaw,
           rawId: sessRaw,
           sessionKey: `Antigravity|${sessRaw}`,
           source: 'Antigravity',
@@ -2714,11 +2822,15 @@ class AgentMonitor {
       }
     }
 
-    const pKey = normAgId(primary.rawId || primary.sessionId);
+    this.antigravityQuestionTimes = questionTimes;
+    const finalPrimary = latestQuestion || primary;
+    if (!finalPrimary) return null;
+
+    const pKey = normAgId(finalPrimary.rawId || finalPrimary.sessionId);
     const primaryMerged = mergedSessions.find(s => normAgId(s.rawId) === pKey);
     return {
-      ...primary,
-      ...(primaryMerged?.completion ? { completion: primaryMerged.completion } : (primary.completion ? { completion: primary.completion } : {})),
+      ...finalPrimary,
+      ...(primaryMerged?.completion ? { completion: primaryMerged.completion } : (finalPrimary.completion ? { completion: finalPrimary.completion } : {})),
       ...(mergedSessions.length > 0 ? { sessions: mergedSessions, sessionCount: mergedSessions.length } : {})
     };
   }
@@ -2759,6 +2871,10 @@ class AgentMonitor {
       const state = refreshDynamicState(rawState, now, this.stallEnabled, this.stallMs);
       if (state && isStateFresh(state, now)) {
         const rawId = path.basename(candidate.file);
+        const transcript = path.join(this.paths.antigravity, path.basename(rawId, '.db'), '.system_generated', 'logs', 'transcript.jsonl');
+        const observed = this.antigravityTranscriptCache.get(transcript);
+        if (state.state === 'waiting' && state.stepIdx <= observed?.settledThrough) continue;
+        if (state.state === 'result' && observed?.state?.toolFailed && observed.state.stepIdx === state.stepIdx) continue;
         sessions.push(finalizeSessionCompletion({ ...state, sessionId: rawId, rawId }, 'Antigravity', rawId));
       }
     }
@@ -2778,6 +2894,8 @@ class AgentMonitor {
       task: s.task,
       at: s.at,
       ...(s.inFlight ? { inFlight: true } : {}),
+      ...(s.isQuestionStep ? { isQuestionStep: true } : {}),
+      ...(s.toolFailed ? { toolFailed: true } : {}),
       ...(Number.isFinite(s.stepIdx) ? { stepIdx: s.stepIdx } : {}),
       ...(s.completion ? { completion: s.completion } : {})
     }));
@@ -2830,7 +2948,19 @@ class AgentMonitor {
         const baseTask = cleanSummary(p.toolSummary || p.toolName || '正在执行工具');
         const nextTask = p.toolSummary ? `推进中 (${p.toolSummary})` : '正在分析结果并构思下一步…';
         const stepDetail = p.toolDetail || null;
-        if (inFlight) return { source: 'Antigravity', rawId, state: 'working', task: baseTask, baseTask, taskDetail: stepDetail, at: latestMtime, startedAt: latestMtime, stepIdx: row.idx, inFlight: true };
+        if (inFlight) {
+          const task = p.isQuestion ? '需要主人确认指示或选项' : baseTask;
+          return { source: 'Antigravity', rawId, state: p.isQuestion ? 'waiting' : 'working',
+            task, baseTask: task, taskDetail: stepDetail, at: latestMtime, startedAt: latestMtime,
+            stepIdx: row.idx, inFlight: true, ...(p.isQuestion ? { isQuestionStep: true } : {}) };
+        }
+        if (p.isQuestion && Number(row.status) === 7) {
+          return {
+            source: 'Antigravity', rawId, state: 'error', task: '提问工具执行出错',
+            taskDetail: stepDetail, at: latestMtime, stepIdx: row.idx, isQuestionStep: true, toolFailed: true,
+            nextState: { state: 'thinking', task: '正在构思下一步…', taskDetail: null }
+          };
+        }
         if (now - latestMtime < TERMINAL_HOLD_MS) {
           return {
             source: 'Antigravity',
@@ -2842,6 +2972,7 @@ class AgentMonitor {
             at: latestMtime,
             stepIdx: row.idx,
             inFlight: false,
+            ...(p.isQuestion ? { isQuestionStep: true } : {}),
             completion: makeCompletion({
               source: 'Antigravity',
               rawId,
@@ -2853,7 +2984,7 @@ class AgentMonitor {
             })
           };
         }
-        return { source: 'Antigravity', rawId, state: 'thinking', task: nextTask, taskDetail: p.toolSummary ? stepDetail : null, at: latestMtime, stepIdx: row.idx, inFlight: false };
+        return { source: 'Antigravity', rawId, state: 'thinking', task: nextTask, taskDetail: p.toolSummary ? stepDetail : null, at: latestMtime, stepIdx: row.idx, inFlight: false, ...(p.isQuestion ? { isQuestionStep: true } : {}) };
       }
       if (row.step_type === 15) {
         if (inFlight) return { source: 'Antigravity', rawId, state: 'thinking', task: '正在深度思考与规划…', baseTask: '正在深度思考与规划…', taskDetail: null, at: latestMtime, startedAt: latestMtime, stepIdx: row.idx, inFlight: true };
@@ -2927,7 +3058,9 @@ class AgentMonitor {
       let rawState = cachedState;
       if (!cached || cached.mtime !== candidate.mtime) {
         rawState = this.checkAntigravityTranscriptSingle(now, candidate.file, candidate.mtime);
-        this.antigravityTranscriptCache.set(candidate.file, { mtime: candidate.mtime, state: rawState });
+        const parsed = this.cachedAg;
+        const settledThrough = parsed.file === candidate.file && parsed.mtime === candidate.mtime ? parsed.settledThrough : undefined;
+        this.antigravityTranscriptCache.set(candidate.file, { mtime: candidate.mtime, state: rawState, settledThrough });
       }
       const state = refreshDynamicState(rawState, now, this.stallEnabled, this.stallMs);
       if (state && isStateFresh(state, now)) {
@@ -2955,7 +3088,10 @@ class AgentMonitor {
       task: s.task,
       at: s.at,
       ...(s.inFlight ? { inFlight: true } : {}),
+      ...(s.isQuestionStep ? { isQuestionStep: true } : {}),
+      ...(s.toolFailed ? { toolFailed: true } : {}),
       ...(Number.isFinite(s.stepIdx) ? { stepIdx: s.stepIdx } : {}),
+      ...(Number.isSafeInteger(s.questionStepIdx) ? { questionStepIdx: s.questionStepIdx } : {}),
       ...(s.completion ? { completion: s.completion } : {})
     }));
     best.sessionCount = sessions.length;
@@ -2992,12 +3128,22 @@ class AgentMonitor {
       let res = null;
       const closedCallIds = new Set();
       let seenLaterStep = false;
+      let settledThrough;
       for (let i = lines.length - 1; i >= 0; i--) {
         let entry;
         try { entry = JSON.parse(lines[i]); } catch { continue; }
         const type = entry.type;
         const status = entry.status;
         const toolCalls = Array.isArray(entry.tool_calls) ? entry.tool_calls : [];
+        const genericStatus = type === 'GENERIC' ? String(status || '').toUpperCase() : '';
+        if (settledThrough === undefined && Number.isInteger(entry.step_index)) {
+          // An in-progress GENERIC row may already exist while the question is on screen.
+          const finishedTool = genericStatus === 'DONE' || genericStatus === 'ERROR';
+          settledThrough = finishedTool ? entry.step_index : entry.step_index - 1;
+        }
+
+        // Running GENERIC rows can already carry the call ID.
+        if (genericStatus === 'RUNNING' || genericStatus === 'IN_PROGRESS' || genericStatus === 'PENDING' || genericStatus === 'QUEUED') continue;
 
         if (entry.call_id) closedCallIds.add(entry.call_id);
         if (entry.tool_call_id) closedCallIds.add(entry.tool_call_id);
@@ -3033,7 +3179,7 @@ class AgentMonitor {
               if (id) closedCallIds.add(id);
             }
             if (openToolCalls.length > 0) {
-              const askTool = openToolCalls.find(tc => tc.name === 'ask_question' || tc.name === 'ask_user');
+              const askTool = openToolCalls.find(tc => isAntigravityQuestionTool(tc.name));
               if (askTool) {
                 res = {
                   source: 'Antigravity',
@@ -3044,6 +3190,9 @@ class AgentMonitor {
                   at: latestMtime,
                   startedAt: latestMtime,
                   stepIdx: entry.step_index ?? -1,
+                  // SQLite indexes the individual tool rows following the transcript's planner row.
+                  questionStepIdx: Number.isSafeInteger(entry.step_index) && entry.step_index >= 0
+                    ? entry.step_index + toolCalls.indexOf(askTool) + 1 : undefined,
                   inFlight: true
                 };
                 break;
@@ -3146,6 +3295,19 @@ class AgentMonitor {
 
         if (type === 'GENERIC') {
           const nextTask = '正在分析执行结果并构思下一步…';
+          if (genericStatus === 'ERROR') {
+            res = {
+              source: 'Antigravity',
+              state: 'error',
+              task: '工具执行出错',
+              taskDetail: finalizeTaskDetail(entry.content),
+              at: latestMtime,
+              stepIdx: entry.step_index ?? -1,
+              toolFailed: true,
+              nextState: { state: 'thinking', task: '正在构思下一步…', taskDetail: null }
+            };
+            break;
+          }
           if (now - latestMtime < TERMINAL_HOLD_MS) {
             for (let j = i - 1; j >= Math.max(0, i - 5); j--) {
               try {
@@ -3188,7 +3350,7 @@ class AgentMonitor {
 
         seenLaterStep = true;
       }
-      this.cachedAg = { file: latestFile, mtime: latestMtime, state: res };
+      this.cachedAg = { file: latestFile, mtime: latestMtime, state: res, settledThrough };
       return refreshDynamicState(res, now, this.stallEnabled, this.stallMs);
     } catch {}
     return null;

@@ -1,7 +1,7 @@
 ﻿Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Drawing, System.Windows.Forms
 
 $ErrorActionPreference = 'Continue'
-$script:AppVersion = "1.6.6"
+$script:AppVersion = "1.7.0"
 $BaseDir = if ($PSScriptRoot) { $PSScriptRoot } elseif ($MyInvocation.MyCommand.Path) { Split-Path -Parent $MyInvocation.MyCommand.Path } else { (Get-Location).Path }
 
 # ============================================================================
@@ -127,6 +127,7 @@ try {
 # ============================================================================
 $NativeCode = @"
 using System;
+using System.Collections.Generic;
 using System.Text;
 using System.Runtime.InteropServices;
 
@@ -317,6 +318,48 @@ public static class AgentPetNative {
 
     [DllImport("shcore.dll", SetLastError = true)]
     public static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("icu.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern IntPtr ubrk_open(int kind, IntPtr locale, IntPtr text, int length, ref int error);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("icu.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern int ubrk_next(IntPtr iterator);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [DllImport("icu.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern void ubrk_close(IntPtr iterator);
+
+    public static string[] SplitTextElements(string text) {
+        if (String.IsNullOrEmpty(text)) return new string[0];
+
+        // The iterator references the UTF-16 buffer until it is closed.
+        const int UbrkCharacter = 0;
+        GCHandle pinnedText = GCHandle.Alloc(text, GCHandleType.Pinned);
+        IntPtr iterator = IntPtr.Zero;
+        try {
+            int error = 0;
+            iterator = ubrk_open(UbrkCharacter, IntPtr.Zero, pinnedText.AddrOfPinnedObject(), text.Length, ref error);
+            if (error > 0 || iterator == IntPtr.Zero) return null;
+
+            var elements = new List<string>();
+            for (int start = 0, end = ubrk_next(iterator); end >= 0; start = end, end = ubrk_next(iterator)) {
+                elements.Add(text.Substring(start, end - start));
+            }
+            return elements.ToArray();
+        } catch (DllNotFoundException) {
+            return null;
+        } catch (EntryPointNotFoundException) {
+            return null;
+        } finally {
+            try {
+                if (iterator != IntPtr.Zero) ubrk_close(iterator);
+            } finally {
+                pinnedText.Free();
+            }
+        }
+    }
 
     public static double[] GetMonitorWorkAreaDIP(int physicalX, int physicalY) {
         try {
@@ -774,11 +817,165 @@ $WeekQuotaAlert   = $Window.FindName("WeekQuotaAlert")
 $WeekTrack        = $Window.FindName("WeekTrack")
 $WeekBar          = $Window.FindName("WeekBar")
 
-$QuotePanel       = $Window.FindName("QuotePanel")
-$QuoteSpeaker     = $Window.FindName("QuoteSpeaker")
-$QuoteHintBadge   = $Window.FindName("QuoteHintBadge")
-$QuoteHint        = $Window.FindName("QuoteHint")
-$QuoteText        = $Window.FindName("QuoteText")
+$QuoteCloudHost       = $Window.FindName("QuoteCloudHost")
+$QuoteCloudPath       = $Window.FindName("QuoteCloudPath")
+$QuoteCloudHighlight  = $Window.FindName("QuoteCloudHighlight")
+$QuoteCloudShadow     = $Window.FindName("QuoteCloudShadow")
+$QuotePanel           = $Window.FindName("QuotePanel")
+$QuoteStampWatermark  = $Window.FindName("QuoteStampWatermark")
+$QuoteNameplate       = $Window.FindName("QuoteNameplate")
+$QuoteNameplateShadow = $Window.FindName("QuoteNameplateShadow")
+$QuoteGlyph           = $Window.FindName("QuoteGlyph")
+$QuoteSpeaker         = $Window.FindName("QuoteSpeaker")
+$QuoteBodyHost        = $Window.FindName("QuoteBodyHost")
+$QuoteTextMeasure     = $Window.FindName("QuoteTextMeasure")
+$QuoteHintBadge       = $Window.FindName("QuoteHintBadge")
+$QuoteHint            = $Window.FindName("QuoteHint")
+$QuoteCaretShift      = $Window.FindName("QuoteCaretShift")
+$QuoteText            = $Window.FindName("QuoteText")
+
+$script:QuoteFullText = ""
+$script:QuoteTextElements = @()
+$script:QuoteTypeIndex = 0
+$script:QuoteTypewriterTimer = New-Object System.Windows.Threading.DispatcherTimer
+$script:QuoteTypewriterTimer.Interval = [TimeSpan]::FromMilliseconds(28)
+$script:QuoteTypewriterTimer.Add_Tick({
+    if (-not $script:QuoteTextElements -or $script:QuoteTypeIndex -ge $script:QuoteTextElements.Count) {
+        $script:QuoteTypewriterTimer.Stop()
+        return
+    }
+    $script:QuoteTypeIndex++
+    $QuoteText.Text = -join $script:QuoteTextElements[0..($script:QuoteTypeIndex - 1)]
+    if ($script:QuoteTypeIndex -ge $script:QuoteTextElements.Count) {
+        $script:QuoteTypewriterTimer.Stop()
+    }
+})
+
+function Split-QuoteGraphemes([string]$text) {
+    if ([string]::IsNullOrEmpty($text)) { return @() }
+    $elements = [AgentPetNative]::SplitTextElements($text)
+    if ($null -ne $elements) { return $elements }
+    # Without system ICU, reveal lines with joined, toned, or flag emoji together.
+    if ($text -match '\u200D|\uD83C[\uDDE6-\uDDFF\uDFFB-\uDFFF]|\uDB40[\uDC20-\uDC7F]') { return $text }
+
+    $list = [System.Collections.Generic.List[string]]::new()
+    $en = [System.Globalization.StringInfo]::GetTextElementEnumerator($text)
+    while ($en.MoveNext()) {
+        $list.Add($en.GetTextElement())
+    }
+    return $list.ToArray()
+}
+
+function Stop-QuoteTypewriter([switch]$RevealFull) {
+    if ($script:QuoteTypewriterTimer) {
+        $script:QuoteTypewriterTimer.Stop()
+    }
+    if ($RevealFull -and $script:QuoteFullText -and $QuoteText -and $QuoteText.Text -cne $script:QuoteFullText) {
+        $QuoteText.Text = $script:QuoteFullText
+        $script:QuoteTypeIndex = if ($script:QuoteTextElements) { $script:QuoteTextElements.Count } else { $script:QuoteFullText.Length }
+    }
+}
+
+function Set-QuoteDisplayText([string]$text, [switch]$Animate) {
+    if ($null -eq $text) { $text = "" }
+    Stop-QuoteTypewriter
+    $script:QuoteFullText = $text
+    $script:QuoteTextElements = Split-QuoteGraphemes $text
+    if ($QuoteTextMeasure) { $QuoteTextMeasure.Text = $text }
+    if ($QuoteText) { $QuoteText.ToolTip = $text }
+    if ($Animate -and $script:QuoteTextElements.Count -gt 1) {
+        $script:QuoteTypeIndex = 1
+        if ($QuoteText) { $QuoteText.Text = $script:QuoteTextElements[0] }
+        if ($script:QuoteTypewriterTimer) { $script:QuoteTypewriterTimer.Start() }
+    } else {
+        $script:QuoteTypeIndex = $script:QuoteTextElements.Count
+        if ($QuoteText) { $QuoteText.Text = $text }
+    }
+    if ($script:currentBubblePanel -eq "quote") {
+        Sync-BubbleGeometryAndAnchor
+    }
+}
+
+function Sync-QuoteCaretAnimation([bool]$active) {
+    if (-not $QuoteCaretShift) { return }
+    $QuoteCaretShift.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $null)
+    $QuoteCaretShift.Y = 0
+    if (-not $active) { return }
+    $anim = [System.Windows.Media.Animation.DoubleAnimation]::new(0.0, 2.4, [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(820)))
+    $anim.AutoReverse = $true
+    $anim.RepeatBehavior = [System.Windows.Media.Animation.RepeatBehavior]::Forever
+    $ease = [System.Windows.Media.Animation.SineEase]::new()
+    $ease.EasingMode = 'EaseInOut'
+    $anim.EasingFunction = $ease
+    $QuoteCaretShift.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $anim)
+}
+
+function Update-QuoteCloudGeometry([double]$w, [double]$cardH) {
+    if (-not $QuoteCloudPath -or -not $QuoteCloudHost) { return }
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $top = 11.0
+    $bot = [Math]::Max(80.0, $cardH)
+    $midY = ($top + $bot) / 2.0
+    $f = { param([double]$v) $v.ToString("0.##", $inv) }
+
+    # Organic gently-bulged cloud pillow seamlessly flowing into a curved moon-beak speech tail pointing down-right toward pet
+    $cloudData = @(
+        "M $(& $f 26),$(& $f ($top + 2))"
+        "C $(& $f 86),$(& $f ($top - 3.2)) $(& $f ($w - 86)),$(& $f ($top - 3.2)) $(& $f ($w - 26)),$(& $f ($top + 2))"
+        "C $(& $f ($w - 7)),$(& $f ($top + 4)) $(& $f ($w - 1)),$(& $f ($top + 18)) $(& $f ($w - 2.2)),$(& $f $midY)"
+        "C $(& $f ($w - 3.2)),$(& $f ($bot - 16)) $(& $f ($w - 8)),$(& $f ($bot - 3)) $(& $f ($w - 26)),$(& $f ($bot - 1.5))"
+        "C $(& $f ($w - 36)),$(& $f ($bot - 0.8)) $(& $f ($w - 46)),$(& $f ($bot + 0.2)) $(& $f ($w - 56)),$(& $f ($bot + 0.2))"
+        "C $(& $f ($w - 55)),$(& $f ($bot + 8.0)) $(& $f ($w - 51)),$(& $f ($bot + 14.0)) $(& $f ($w - 44)),$(& $f ($bot + 17.8))"
+        "C $(& $f ($w - 58)),$(& $f ($bot + 14.8)) $(& $f ($w - 69)),$(& $f ($bot + 9.0)) $(& $f ($w - 76)),$(& $f ($bot + 0.5))"
+        "C $(& $f ($w - 116)),$(& $f ($bot + 2.0)) $(& $f 68),$(& $f ($bot + 1.5)) $(& $f 26),$(& $f ($bot - 1.5))"
+        "C $(& $f 8),$(& $f ($bot - 3)) $(& $f 3.2),$(& $f ($bot - 16)) $(& $f 2.2),$(& $f $midY)"
+        "C $(& $f 1),$(& $f ($top + 18)) $(& $f 7),$(& $f ($top + 4)) $(& $f 26),$(& $f ($top + 2)) Z"
+    ) -join " "
+    $QuoteCloudPath.Data = [System.Windows.Media.Geometry]::Parse($cloudData)
+
+    if ($QuoteCloudHighlight) {
+        $hiData = "M $(& $f 32),$(& $f ($top + 5.2)) C $(& $f 88),$(& $f ($top + 0.4)) $(& $f ($w - 88)),$(& $f ($top + 0.4)) $(& $f ($w - 32)),$(& $f ($top + 5.2))"
+        $QuoteCloudHighlight.Data = [System.Windows.Media.Geometry]::Parse($hiData)
+    }
+}
+
+function Sync-QuoteBubbleChrome($t) {
+    if (-not $t) { $t = Get-CurrentTheme }
+    $isQuote = ($script:currentBubblePanel -eq "quote")
+    if ($isQuote) {
+        if ($BubbleBorder) {
+            $BubbleBorder.Background = [System.Windows.Media.Brushes]::Transparent
+            $BubbleBorder.BorderThickness = [System.Windows.Thickness]::new(0)
+            $BubbleBorder.Padding = [System.Windows.Thickness]::new(0)
+            # QT-01: QuoteCloudPath already renders the outer cloud shadow; remove BubbleBorder's shadow so body text & caret stay razor-sharp.
+            $BubbleBorder.Effect = $null
+        }
+        if ($QuoteCloudHost) { $QuoteCloudHost.Visibility = [System.Windows.Visibility]::Visible }
+        if ($QuoteCloudPath) {
+            $QuoteCloudPath.Fill = $BrushConv.ConvertFromString($t.BubbleBg)
+            $QuoteCloudPath.Stroke = $BrushConv.ConvertFromString($t.Border)
+        }
+        if ($QuoteCloudShadow) {
+            $QuoteCloudShadow.Color = $ColorConv.ConvertFromString($t.ShadowColor)
+            $QuoteCloudShadow.Opacity = 0.26
+        }
+        if ($Tail) { $Tail.Visibility = [System.Windows.Visibility]::Collapsed }
+        if ($TailNear) { $TailNear.Visibility = [System.Windows.Visibility]::Collapsed }
+        Sync-QuoteCaretAnimation $true
+    } else {
+        if ($BubbleBorder) {
+            $BubbleBorder.Background = $BrushConv.ConvertFromString($t.BubbleBg)
+            if ($BubbleShadow -and (-not [Object]::ReferenceEquals($BubbleBorder.Effect, $BubbleShadow))) {
+                $BubbleBorder.Effect = $BubbleShadow
+            }
+        }
+        if ($QuoteCloudHost) { $QuoteCloudHost.Visibility = [System.Windows.Visibility]::Collapsed }
+        if ($Tail) { $Tail.Visibility = [System.Windows.Visibility]::Visible }
+        if ($TailNear) { $TailNear.Visibility = [System.Windows.Visibility]::Visible }
+        Sync-QuoteCaretAnimation $false
+        Stop-QuoteTypewriter -RevealFull
+    }
+}
 
 $BubbleTailPanel  = $Window.FindName("BubbleTailPanel")
 $Tail             = $Window.FindName("Tail")
@@ -1406,7 +1603,7 @@ function Update-Theme {
         if ($WorkTask.Text -cne $nextWorkText) { $WorkTask.Text = $nextWorkText }
     }
     $activeWorkState = if ($script:currentBubblePanel -eq "work" -and $script:lastAgentState) { $script:lastAgentState } else { "working" }
-    if ($script:currentBubblePanel -ne "quota") {
+    if ($script:currentBubblePanel -notin @("quota", "quote")) {
         [void](Apply-WorkVisualStyle $activeWorkState $t)
     }
     if ($script:currentBubblePanel -eq "work" -and $WorkStatusPanel -and $WorkStatusPanel.Visibility -eq [System.Windows.Visibility]::Visible) {
@@ -1424,6 +1621,7 @@ function Update-Theme {
     }
     $ShortQuotaStamp.Source = $stamp
     $WorkBodyWatermark.Source = $stamp
+    if ($QuoteStampWatermark) { $QuoteStampWatermark.Source = $stamp }
     $QuotaSourceIcon.Source = $script:AgentIcons["codex"]
     $QuotaHeader.Foreground      = $accentBrush
     $QuotaPlanBadge.Background   = $badgeBg
@@ -1438,10 +1636,19 @@ function Update-Theme {
     $WeekTrack.Background        = $trackBrush
 
     $QuoteSpeaker.Text       = $t.SpeakerName
-    $QuoteSpeaker.Foreground = $accentBrush
-    if ($QuoteHintBadge) { $QuoteHintBadge.Background = $badgeBg }
+    $QuoteSpeaker.Foreground = [System.Windows.Media.Brushes]::White
+    if ($QuoteGlyph) {
+        $QuoteGlyph.Text = if ($t.WatermarkGlyph) { [string]$t.WatermarkGlyph } else { "✧" }
+        $QuoteGlyph.Foreground = $BrushConv.ConvertFromString("#F0FFFFFF")
+    }
+    if ($QuoteNameplate) {
+        $QuoteNameplate.Background  = $accentBrush
+        $QuoteNameplate.BorderBrush = $bgBrush
+    }
+    if ($QuoteHintBadge) { $QuoteHintBadge.Background = [System.Windows.Media.Brushes]::Transparent }
     $QuoteHint.Foreground    = $badgeFg
     $QuoteText.Foreground    = $bodyBrush
+    Sync-QuoteBubbleChrome $t
 
     Set-DeepSeekThemeColors $t $accentBrush $subBrush $mutedBrush $bodyBrush $pctBrush $badgeBg $badgeFg
 
@@ -1457,7 +1664,7 @@ function Sync-BubbleGeometryAndAnchor {
     $bs = if ($Config.BubbleScale) { [double]$Config.BubbleScale } else { 1.0 }
     $bs = [Math]::Max(0.8, [Math]::Min(1.3, $bs))
     $isWork = ($script:currentBubblePanel -eq "work")
-
+    $isQuote = ($script:currentBubblePanel -eq "quote")
     $isTicket = ($script:currentBubblePanel -eq "quota")
     $targetW = if ($isWork -or $isTicket) { 254.0 } else { 264.0 }
     # Keep the original non-work card center and bottom anchor as the ticket narrows.
@@ -1482,18 +1689,22 @@ function Sync-BubbleGeometryAndAnchor {
         $BubbleBorder.MinHeight = 72.0
         $BubbleBorder.MaxHeight = $maxWorkH
         $BubbleBorder.Padding   = [System.Windows.Thickness]::new(0)
+    } elseif ($isQuote) {
+        # Keep QuoteTextMeasure synced if QuoteText.Text was assigned directly outside Set-QuoteDisplayText
+        if ($QuoteTextMeasure -and $QuoteText -and ((-not $script:QuoteTypewriterTimer) -or (-not $script:QuoteTypewriterTimer.IsEnabled))) {
+            if ($QuoteTextMeasure.Text -cne $QuoteText.Text) { $QuoteTextMeasure.Text = $QuoteText.Text }
+        }
+        $BubbleBorder.Height          = [double]::NaN
+        $BubbleBorder.MinHeight       = 88.0
+        $BubbleBorder.MaxHeight       = 132.0
+        $BubbleBorder.Padding         = [System.Windows.Thickness]::new(0)
+        $BubbleBorder.BorderThickness = [System.Windows.Thickness]::new(0)
+        $BubbleBorder.Background      = [System.Windows.Media.Brushes]::Transparent
     } else {
         $BubbleBorder.Height    = 130.0
         $BubbleBorder.MinHeight = 130.0
         $BubbleBorder.MaxHeight = 130.0
-        if ($script:currentBubblePanel -eq "deepseek") {
-            $BubbleBorder.Padding = [System.Windows.Thickness]::new(0)
-        } elseif ($script:currentBubblePanel -eq "quote" -and [double]$Config.FontScale -ge 1.30) {
-            # Give large text more room without changing the card height or tail anchor.
-            $BubbleBorder.Padding = [System.Windows.Thickness]::new(12, 4, 12, 4)
-        } else {
-            $BubbleBorder.Padding = [System.Windows.Thickness]::new(12, 8, 12, 8)
-        }
+        $BubbleBorder.Padding   = [System.Windows.Thickness]::new(0)
     }
 
     if (-not $isTicket -and $BubbleBorder.Clip) {
@@ -1505,6 +1716,10 @@ function Sync-BubbleGeometryAndAnchor {
     [System.Windows.Controls.Canvas]::SetLeft($Bubble, $baseLeft + ($bs - 1.0) * 55.0)
 
     # Flush Measure -> Arrange synchronously before reading ActualHeight so Top/Origin never lag by 1 frame
+    if ($isQuote -and $QuotePanel) {
+        if ($QuoteBodyHost) { $QuoteBodyHost.InvalidateMeasure() }
+        $QuotePanel.InvalidateMeasure()
+    }
     $BubbleBorder.InvalidateMeasure()
     $Bubble.InvalidateMeasure()
     if ($Window.IsLoaded -or $Bubble.IsArrangeValid) {
@@ -1520,9 +1735,18 @@ function Sync-BubbleGeometryAndAnchor {
     } elseif ($BubbleBorder.DesiredSize.Height -gt 1.0) {
         [double]$BubbleBorder.DesiredSize.Height
     } else {
-        if ($isWork) { 72.0 } else { 130.0 }
+        if ($isWork) { 72.0 } elseif ($isQuote) { 96.0 } else { 130.0 }
     }
-    $cardH = if ($isWork) { [Math]::Max(72.0, [Math]::Min($maxWorkH, $rawCardH)) } else { $BubbleBorder.Height }
+    $cardH = if ($isWork) {
+        [Math]::Max(72.0, [Math]::Min($maxWorkH, $rawCardH))
+    } elseif ($isQuote) {
+        [Math]::Max(88.0, [Math]::Min(132.0, $rawCardH))
+    } else {
+        $BubbleBorder.Height
+    }
+    if ($isQuote) {
+        Update-QuoteCloudGeometry $targetW $cardH
+    }
 
     $tailH = if ($BubbleTailPanel -and $BubbleTailPanel.ActualHeight -gt 1.0) {
         [double]$BubbleTailPanel.ActualHeight
@@ -1535,7 +1759,7 @@ function Sync-BubbleGeometryAndAnchor {
 
     [System.Windows.Controls.Canvas]::SetTop($Bubble, 169.0 - $cardH)
     $Bubble.RenderTransformOrigin = [System.Windows.Point]::new(0.50, [Math]::Round($cardH / $totalH, 4))
-    if ($BubbleShadow) {
+    if ($BubbleShadow -or $QuoteCloudShadow) {
         # The stage clips to the window. Keep the effect inside it at full zoom.
         # Reflection swaps left and right, so the smaller horizontal margin serves both facings.
         $stageWidth = $Root.Parent.Width
@@ -1545,9 +1769,12 @@ function Sync-BubbleGeometryAndAnchor {
         $bottom = [System.Windows.Controls.Canvas]::GetTop($Root) + 169.0
         $sideRoom = [Math]::Min($centerX - $halfWidth, $stageWidth - $centerX - $halfWidth)
         $topRoom = $bottom - $cardH * $bs
-        $bottomRoom = $stageHeight - $bottom - $BubbleShadow.ShadowDepth * $bs
+        $shDepth = if ($BubbleShadow) { $BubbleShadow.ShadowDepth } else { 4.0 }
+        $bottomRoom = $stageHeight - $bottom - $shDepth * $bs
         $space = [Math]::Min([Math]::Min($sideRoom, $topRoom), $bottomRoom)
-        $BubbleShadow.BlurRadius = [Math]::Max(0.0, [Math]::Min(16.0, [Math]::Floor(($space - 1.0) / $bs)))
+        $clampedBlur = [Math]::Max(0.0, [Math]::Min(16.0, [Math]::Floor(($space - 1.0) / $bs)))
+        if ($BubbleShadow) { $BubbleShadow.BlurRadius = $clampedBlur }
+        if ($QuoteCloudShadow) { $QuoteCloudShadow.BlurRadius = [Math]::Min(14.0, $clampedBlur) }
     }
     $Bubble.InvalidateArrange()
     if ($Window.IsLoaded -or $Bubble.IsArrangeValid) {
@@ -1938,11 +2165,37 @@ function Update-FontScale {
     foreach ($label in @($ShortLabel, $WeekLabel)) {
         $label.LineHeight = [Math]::Ceiling(13.0 * $fs)
     }
-    $QuoteSpeaker.FontSize     = [Math]::Round(12.5 * $fs, 1)
-    $QuoteHint.FontSize        = [Math]::Round(10.0 * $fs, 1)
-    $QuoteText.FontSize        = [Math]::Round(13.5 * $fs, 1)
+    $quoteNameFs = [Math]::Min(1.22, $fs)
+    $QuoteSpeaker.FontSize     = [Math]::Round(11.2 * $quoteNameFs, 1)
+    if ($QuoteGlyph) { $QuoteGlyph.FontSize = [Math]::Round(9.8 * $quoteNameFs, 1) }
+    $QuoteHint.FontSize        = [Math]::Round(10.2 * [Math]::Min(1.15, $fs), 1)
+    $QuoteText.FontSize        = [Math]::Round(13.0 * $fs, 1)
     $QuoteText.LineHeight      = [Math]::Round(20.0 * $fs, 1)
     $QuoteText.MaxHeight       = 3 * $QuoteText.LineHeight
+    if ($QuoteTextMeasure) {
+        $QuoteTextMeasure.FontSize   = $QuoteText.FontSize
+        $QuoteTextMeasure.LineHeight = $QuoteText.LineHeight
+        $QuoteTextMeasure.MaxHeight  = $QuoteText.MaxHeight
+    }
+    if ($QuoteBodyHost) {
+        if ($fs -ge 1.30) {
+            $QuoteBodyHost.Margin = [System.Windows.Thickness]::new(16, 25, 16, 1)
+        } else {
+            $QuoteBodyHost.Margin = [System.Windows.Thickness]::new(18, 26, 18, 2)
+        }
+    }
+    if ($QuoteHintBadge) {
+        if ($fs -ge 1.30) {
+            $QuoteHintBadge.MinHeight = 18
+            $QuoteHintBadge.Margin = [System.Windows.Thickness]::new(0, 0, 13, 3)
+        } else {
+            $QuoteHintBadge.MinHeight = 20
+            $QuoteHintBadge.Margin = [System.Windows.Thickness]::new(0, 0, 13, 4)
+        }
+    }
+    if ($QuoteStampWatermark) {
+        $QuoteStampWatermark.Opacity = if ($fs -ge 1.30) { 0.24 } else { 0.44 }
+    }
     Sync-DeepSeekFontScale
     if ($script:currentBubblePanel -in @("quote", "quota")) {
         Sync-BubbleGeometryAndAnchor
@@ -3637,7 +3890,7 @@ function Show-TemporaryQuoteBubble([string]$CharacterKey = $Config.Character, [d
         Show-Bubble 0
         return
     }
-    $QuoteText.Text = Get-RandomCharacterQuote $CharacterKey
+    Set-QuoteDisplayText (Get-RandomCharacterQuote $CharacterKey) -Animate
     Stop-UserBubbleInspection
     Set-ActiveBubblePanel "quote"
     $now = [DateTime]::UtcNow
@@ -3767,15 +4020,20 @@ function Show-Bubble([double]$holdSeconds = 5.2, [switch]$Force, [switch]$NoScal
 
     $wasVisible = $Bubble.Visibility -eq [System.Windows.Visibility]::Visible
     $Bubble.Visibility = [System.Windows.Visibility]::Visible
+    $isQuotePanel = ($script:currentBubblePanel -eq "quote")
+    if ($QuoteCloudHost) {
+        $QuoteCloudHost.Visibility = if ($isQuotePanel) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
+    }
+    Sync-QuoteCaretAnimation $isQuotePanel
     if ($Tail) {
         $Tail.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
         $Tail.Opacity    = 1.0
-        $Tail.Visibility = [System.Windows.Visibility]::Visible
+        $Tail.Visibility = if ($isQuotePanel) { [System.Windows.Visibility]::Collapsed } else { [System.Windows.Visibility]::Visible }
     }
     if ($TailNear) {
         $TailNear.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
         $TailNear.Opacity    = 1.0
-        $TailNear.Visibility = [System.Windows.Visibility]::Visible
+        $TailNear.Visibility = if ($isQuotePanel) { [System.Windows.Visibility]::Collapsed } else { [System.Windows.Visibility]::Visible }
     }
 
     if ($BubbleScale -and $NoScale) {
@@ -3809,6 +4067,8 @@ function Show-Bubble([double]$holdSeconds = 5.2, [switch]$Force, [switch]$NoScal
 
 function Hide-Bubble {
     Stop-UserBubbleInspection
+    Stop-QuoteTypewriter -RevealFull
+    Sync-QuoteCaretAnimation $false
     Close-HoverDetailCard
     if (-not $script:isBubbleOpen) { return }
     $script:isBubbleOpen = $false
@@ -3882,6 +4142,7 @@ function Set-ActiveBubblePanel([string]$mode) {
 
     $t = Get-CurrentTheme
     if ($mode -eq "work") {
+        Sync-QuoteBubbleChrome $t
         $activeState = if ($script:lastAgentState) { $script:lastAgentState } else { "working" }
         [void](Apply-WorkVisualStyle $activeState $t)
         Update-WorkTaskLineBudget
@@ -3892,7 +4153,6 @@ function Set-ActiveBubblePanel([string]$mode) {
             try {
                 $bgBrush = $BrushConv.ConvertFromString($t.BubbleBg)
                 $bdBrush = $BrushConv.ConvertFromString($t.Border)
-                $BubbleBorder.Background  = $bgBrush
                 $BubbleBorder.BorderBrush = $bdBrush
                 if ($Tail) {
                     $Tail.Background      = $bgBrush
@@ -3913,6 +4173,7 @@ function Set-ActiveBubblePanel([string]$mode) {
         if ($mode -eq "deepseek") {
             Sync-DeepSeekFontScale
         }
+        Sync-QuoteBubbleChrome $t
         Sync-BubbleGeometryAndAnchor
     }
 }
@@ -5958,7 +6219,7 @@ function Build-ContextMenu {
             if (-not $script:agentBusy -and -not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) {
                 Set-ActiveBubblePanel $Config.BubbleMode
                 if ($Config.BubbleMode -eq "quote") {
-                    $QuoteText.Text = Get-RandomCharacterQuote $Config.Character
+                    Set-QuoteDisplayText (Get-RandomCharacterQuote $Config.Character) -Animate
                 } elseif ($Config.BubbleMode -eq "deepseek") {
                     Request-BalanceRefresh
                 } else {
@@ -6549,7 +6810,7 @@ $PetImage.Add_MouseLeftButtonUp({
             # Temporary view default panel for 8.0s during busy state without changing default preference
             $script:userInspectUntil = [DateTime]::UtcNow.AddSeconds(8.0)
             if ($defMode -eq "quote") {
-                $QuoteText.Text = Get-RandomCharacterQuote $Config.Character
+                Set-QuoteDisplayText (Get-RandomCharacterQuote $Config.Character) -Animate
             } elseif ($defMode -eq "deepseek") {
                 Request-BalanceRefresh
             } else {
@@ -6561,7 +6822,7 @@ $PetImage.Add_MouseLeftButtonUp({
             Set-PetSprite "happy"
             if (-not $script:isBubbleOpen) {
                 if ($defMode -eq "quote") {
-                    $QuoteText.Text = Get-RandomCharacterQuote $Config.Character
+                    Set-QuoteDisplayText (Get-RandomCharacterQuote $Config.Character) -Animate
                 } elseif ($defMode -eq "deepseek") {
                     Request-BalanceRefresh
                 } else {
@@ -6589,7 +6850,8 @@ $PetImage.Add_LostMouseCapture({
 $Bubble.Add_MouseLeftButtonUp({
     param($s, $e)
     # Only background surfaces cycle panels. Text and button templates are separate targets.
-    if ($e.OriginalSource -notin @($Bubble, $BubbleBorder, $WorkBodyArea, $DeepSeekHeaderBanner,
+    if ($e.OriginalSource -notin @($Bubble, $BubbleBorder, $QuoteCloudHost, $QuoteCloudPath, $QuotePanel,
+                                   $WorkBodyArea, $DeepSeekHeaderBanner,
                                    $DeepSeekBodyHost, $DeepSeekFrostedCard, $Tail, $TailNear)) {
         return
     }
@@ -6630,6 +6892,14 @@ $Bubble.Add_MouseLeftButtonUp({
 })
 
 # Button click event isolation
+if ($QuoteText) {
+    $QuoteText.Add_MouseLeftButtonUp({
+        param($s, $e)
+        if ($script:QuoteTypewriterTimer -and $script:QuoteTypewriterTimer.IsEnabled) {
+            Stop-QuoteTypewriter -RevealFull
+        }
+    })
+}
 if ($QuoteHintBadge) {
     $QuoteHintBadge.Add_Click({
         param($s, $e)
@@ -7475,22 +7745,34 @@ function Apply-AgentStatus($stObj, [DateTime]$UtcNow = [DateTime]::UtcNow) {
         Show-Bubble 0
     }
 
-    # WO-06: waiting or approval state transition alert (bounce + chime)
+    # WO-06 + AG-03: waiting or approval alert (immediate on new state OR new question prompt; dedupe heartbeats; 60s reminder)
     if ($isWaiting) {
-        if ($prevState -ne $state) {
+        $waitingAlertKey = if ($stObj.questionId) {
+            "$($stObj.source)|$state|$($stObj.questionId)"
+        } else {
+            $waitRawId  = if ($stObj.rawId) { [string]$stObj.rawId } elseif ($stObj.sessionId) { [string]$stObj.sessionId } else { "" }
+            $waitStep   = if ($null -ne $stObj.stepIdx) { [string]$stObj.stepIdx } else { "" }
+            $waitPrompt = if ($stObj.taskDetail) { [string]$stObj.taskDetail } elseif ($stObj.task) { [string]$stObj.task } else { "" }
+            "$($stObj.source)|$state|$waitRawId|$waitStep|$waitPrompt"
+        }
+        $isNewWaitPrompt = ($prevState -ne $state) -or ($script:lastWaitingAlertKey -cne $waitingAlertKey)
+        if ($isNewWaitPrompt) {
+            $script:lastWaitingAlertKey = $waitingAlertKey
+            $script:waitingLastAlert = $UtcNow
+            Set-ActiveBubblePanel "work"
+            Show-Bubble 0 -Force
+            Trigger-PetBounce
+            Play-ApproveSound
+        } elseif (-not $script:waitingLastAlert -or ($UtcNow - $script:waitingLastAlert).TotalSeconds -ge 60) {
+            $script:waitingLastAlert = $UtcNow
             Set-ActiveBubblePanel "work"
             Show-Bubble 0 -Force
             Trigger-PetBounce
             Play-ApproveSound
         }
-        if (-not $script:waitingLastAlert -or ($UtcNow - $script:waitingLastAlert).TotalSeconds -ge 60) {
-            $script:waitingLastAlert = $UtcNow
-            Set-ActiveBubblePanel "work"
-            Show-Bubble 0 -Force
-            if ($prevState -eq $state) { Trigger-PetBounce; Play-ApproveSound }
-        }
     } else {
         $script:waitingLastAlert = $null
+        $script:lastWaitingAlertKey = $null
     }
     $script:lastStatusHeartbeatMs = $nowMs
 
@@ -7649,6 +7931,7 @@ function Test-PetOpaqueHit([System.Windows.Point]$screenPt) {
 function Get-StageNcHitTestResult([System.Windows.Point]$screenPt) {
     $bubbleActive = ($Bubble -and $Bubble.Visibility -eq [System.Windows.Visibility]::Visible -and $Bubble.Opacity -ge 0.08)
     if (($bubbleActive -and ((Test-ElementHit $BubbleBorder $screenPt) -or
+                             (Test-ElementHit $QuoteCloudPath $screenPt) -or
                              (Test-ElementHit $Tail $screenPt) -or
                              (Test-ElementHit $TailNear $screenPt))) -or
         (Test-PetOpaqueHit $screenPt)) {
@@ -7743,7 +8026,7 @@ $Timer.Add_Tick({
         Play-ReleaseSound
         $script:happyUntil = [DateTime]::UtcNow.AddSeconds(2.0)
         Set-PetSprite "happy"
-        $QuoteText.Text = Get-CharacterWakeQuote $Config.Character
+        Set-QuoteDisplayText (Get-CharacterWakeQuote $Config.Character) -Animate
         Set-ActiveBubblePanel "quote"
         Show-Bubble 4.0
     }
@@ -7815,7 +8098,7 @@ $Timer.Add_Tick({
         if ($aqMin -gt 0 -and (-not $script:isBubbleOpen) -and (-not $script:manualBubbleHidden)) {
             if (($now - $script:lastAutoQuoteTime).TotalMinutes -ge $aqMin) {
                 $script:lastAutoQuoteTime = $now
-                $QuoteText.Text = Get-RandomCharacterQuote $Config.Character
+                Set-QuoteDisplayText (Get-RandomCharacterQuote $Config.Character) -Animate
                 Set-ActiveBubblePanel "quote"
                 Show-Bubble 5.2
             }
@@ -7877,7 +8160,7 @@ $Window.Add_Loaded({
         return
     }
     # Pop open a friendly greeting bubble on launch for 5.5 seconds
-    $QuoteText.Text = Get-RandomCharacterQuote $Config.Character
+    Set-QuoteDisplayText (Get-RandomCharacterQuote $Config.Character) -Animate
     Set-ActiveBubblePanel "quote"
     Show-Bubble 5.5
 })

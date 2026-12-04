@@ -61,7 +61,7 @@ function writeAgDbFixture(dbPath, rows, mtimeMs) {
     db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata TEXT)');
     const stmt = db.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, ?, ?, ?)');
     for (const r of rows) {
-      stmt.run(r.idx, r.step_type, r.status, typeof r.metadata === 'string' ? r.metadata : JSON.stringify(r.metadata));
+      stmt.run(r.idx, r.step_type, r.status, typeof r.metadata === 'string' || Buffer.isBuffer(r.metadata) ? r.metadata : JSON.stringify(r.metadata));
     }
   } finally {
     db.close();
@@ -506,6 +506,57 @@ try {
     assert.strictEqual(envDefaultStall.m.checkCodex(t310), null);
 
     console.log('[PASS] Scenario 9: 190s 在飞 StallDetectSeconds=0 为 working、默认为 stalled，310s 均过期，冷启动与持续运行一致');
+  }
+
+  // The database can expose the tool step before the matching transcript is written.
+  {
+    const env = createIsolatedMonitor('ag-db-first-question', { AgentMonitor });
+    const db = path.join(env.agDb, 'conversation.db');
+    const nameField = Buffer.from([0x12, 0x0c, ...Buffer.from('ask_question')]);
+    const question = Buffer.concat([Buffer.from([0x22, nameField.length]), nameField]);
+    const step = { idx: 28, step_type: 132, status: 2, metadata: question };
+    writeAgDbFixture(db, [step], t0);
+    const first = env.m.checkAntigravity(t0 + 100);
+    assert.equal(first?.state, 'waiting', 'DB-first native ask_question must trigger the waiting alert');
+    assert.equal(first.sessions[0].state, 'waiting');
+    const peer = writeAgTranscriptFixture(env.agBrain, 'other-conversation', [
+      { step_index: 400, type: 'GENERIC', status: 'DONE' }
+    ], t0 + 58000);
+    assert.equal(env.m.checkAntigravity(t0 + 60000)?.state, 'waiting', 'pending question must not become stalled');
+    fs.unlinkSync(peer);
+    writeAgTranscriptFixture(env.agBrain, 'conversation', [
+      { step_index: 27, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'ask_question', args: {} }] }
+    ], t0 + 61000);
+    assert.equal(env.m.checkAntigravity(t0 + 61500)?.state, 'waiting');
+
+    const answeredAt = t0 + 66000;
+    writeAgTranscriptFixture(env.agBrain, 'conversation', [
+      { step_index: 28, type: 'GENERIC', status: 'RUNNING' }
+    ], t0 + 63500);
+    assert.equal(env.m.checkAntigravity(t0 + 64000)?.state, 'waiting', 'an unfinished tool record is not an answer');
+    writeAgTranscriptFixture(env.agBrain, 'conversation', [
+      { step_index: 28, type: 'GENERIC', status: 'DONE' }
+    ], answeredAt);
+    assert.equal(env.m.checkAntigravity(answeredAt + 100)?.state, 'result', 'answer releases waiting before DB catches up');
+    writeAgTranscriptFixture(env.agBrain, 'conversation', [
+      { step_index: 29, type: 'PLANNER_RESPONSE', status: 'IN_PROGRESS', tool_calls: [{ name: 'run_command' }] }
+    ], answeredAt + 3000);
+    const next = env.m.checkAntigravity(answeredAt + 3100);
+    assert.equal(next?.state, 'working');
+    assert.equal(next.sessions[0].state, 'working');
+    writeAgDbFixture(db, [{ ...step, status: 5 }], answeredAt + 6000);
+    assert.equal(env.m.checkAntigravity(answeredAt + 6100)?.state, 'working');
+
+    for (const [metadata, expected] of [
+      [{ toolName: 'ask_user' }, 'waiting'],
+      [{ toolName: 'custom_tool', toolSummary: 'Investigate ask_question' }, 'working'],
+      [Buffer.concat([Buffer.from([0x32, nameField.length]), nameField]), 'working'],
+      [Buffer.from([0x22, 0xff, ...nameField]), 'working']
+    ]) {
+      writeAgDbFixture(db, [{ ...step, metadata }], answeredAt);
+      assert.equal(env.m.checkAntigravityDbSingle(answeredAt + 100, db, answeredAt)?.state, expected);
+    }
+    console.log('[PASS] Antigravity DB-first question, transcript handoff, answer and ordinary tools');
   }
 
   // =========================================================================
@@ -1121,14 +1172,14 @@ Write-Output "WO36_VERIFIED_OK"
     }
 
     const switched = r1m.m;
-    switched.lastLiveQuotaAt = now0;
+    switched.lastLiveQuotaAt = now0 - 2000;
     let fallback;
     switched.onChange = q => { fallback = q; };
     fs.utimesSync(r1m.f, new Date(), new Date());
     switched.emitFallbackQuota();
     assert.equal(fallback, undefined, 'Touching an old rollout must not undo a live account switch');
     const newer = JSON.parse(fs.readFileSync(r1m.f, 'utf8'));
-    newer.timestamp = new Date(now0 + 1000).toISOString();
+    newer.timestamp = new Date(now0 - 1000).toISOString();
     newer.payload.rate_limits.plan_type = 'plus';
     fs.appendFileSync(r1m.f, JSON.stringify(newer) + '\n');
     switched.emitFallbackQuota();
@@ -1762,6 +1813,243 @@ Write-Output "WO36_VERIFIED_OK"
     }
 
     console.log('[PASS] Scenario 18: FIX-04 Node 无缓存冷却/限流回执与 balanceBusy 在途标记接力/预算封顶/小数时间验证通过');
+  }
+
+  // =========================================================================
+  // 场景 19: AG-01 / AG-02 / CX-01 / CX-02 专项回归
+  // =========================================================================
+  {
+    const baseNow = Date.now();
+    const askNameBuf = Buffer.from('ask_question');
+    const askMetaBuf = Buffer.concat([Buffer.from([0x22, askNameBuf.length + 2, 0x12, askNameBuf.length]), askNameBuf]);
+    const askRow = { step_index: 27, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'ask_question' }] };
+
+    // 19a (AG-01): 同会话 DB 已回答/进入新工具，Transcript 滞留在 ask_question -> 不卡 waiting
+    const envAg01 = createIsolatedMonitor('s19-ag01', { AgentMonitor });
+    const ag01DbFile = path.join(envAg01.agDb, 'conv-ag01.db');
+    writeAgTranscriptFixture(envAg01.agBrain, 'conv-ag01', [askRow], baseNow - 20_000);
+    writeAgDbFixture(ag01DbFile, [{ idx: 28, step_type: 132, status: 2, metadata: askMetaBuf }], baseNow - 20_000);
+    let agRes = envAg01.m.checkAntigravity(baseNow - 19_900);
+    assert.strictEqual(agRes?.state, 'waiting', '19a initial question must be waiting');
+
+    writeAgDbFixture(ag01DbFile, [{ idx: 28, step_type: 132, status: 5, metadata: askMetaBuf }], baseNow - 16_000);
+    agRes = envAg01.m.checkAntigravity(baseNow - 15_900);
+    assert.strictEqual(agRes?.state, 'result', '19a DB answer must clear stale transcript waiting');
+    assert.strictEqual(agRes?.sessions?.[0]?.state, 'result', '19a session list must also clear waiting');
+
+    writeAgDbFixture(ag01DbFile, [{ idx: 29, step_type: 132, status: 2, metadata: { toolName: 'run_command' } }], baseNow - 12_000);
+    agRes = envAg01.m.checkAntigravity(baseNow - 11_900);
+    assert.strictEqual(agRes?.state, 'working', '19a DB next tool must switch to working');
+    assert.strictEqual(agRes?.sessions?.[0]?.state, 'working', '19a session list must switch to working');
+
+    // 19b (AG-02): 无 DB 时，ask_question 后追加 GENERIC / RUNNING 保持 waiting；GENERIC / DONE 切 result
+    const envAg02 = createIsolatedMonitor('s19-ag02', { AgentMonitor });
+    writeAgTranscriptFixture(envAg02.agBrain, 'conv-ag02', [askRow, { step_index: 28, type: 'GENERIC', status: 'RUNNING' }], baseNow - 5_000);
+    let ag02Res = envAg02.m.checkAntigravity(baseNow - 4_900);
+    assert.strictEqual(ag02Res?.state, 'waiting', '19b open GENERIC/RUNNING must preserve waiting');
+    writeAgTranscriptFixture(envAg02.agBrain, 'conv-ag02', [askRow, { step_index: 28, type: 'GENERIC', status: 'DONE' }], baseNow - 2_000);
+    ag02Res = envAg02.m.checkAntigravity(baseNow - 1_900);
+    assert.strictEqual(ag02Res?.state, 'result', '19b finished GENERIC/DONE must transition to result');
+
+    // 19c (CX-01 & CX-02): Codex 离线额度桶筛选、跨会话回退与事件时间戳 7 天有效性
+    const makeOfflineEvent = (ts, payload) => JSON.stringify({ type: 'event_msg', timestamp: new Date(ts).toISOString(), payload });
+    const makeQuotaEv = (ts, limitId, remaining) => makeOfflineEvent(ts, {
+      type: 'token_count',
+      rate_limits: { ...(limitId !== undefined ? { limit_id: limitId } : {}), plan_type: 'plus', primary: { used_percent: 100 - remaining, window_minutes: 300 } }
+    });
+
+    // CX-01: 非 codex 桶后写入不覆盖 codex 桶
+    const cx1Events = [];
+    const envCx1 = createIsolatedMonitor('s19-cx01', { AgentMonitor, onChange: (e) => { if (e?.type === 'quota') cx1Events.push(e); } });
+    const cx1File = path.join(envCx1.m.paths.codex, 'sessions', '2026', '12', '05', 'rollout-cx1.jsonl');
+    fs.mkdirSync(path.dirname(cx1File), { recursive: true });
+    fs.writeFileSync(cx1File, [makeQuotaEv(baseNow - 12_000, 'codex', 80), makeQuotaEv(baseNow - 6_000, 'other-bucket', 2)].join('\n') + '\n', 'utf8');
+    setFileMtime(cx1File, baseNow - 6_000);
+    envCx1.m.emitFallbackQuota();
+    assert.strictEqual(cx1Events.length, 1);
+    assert.strictEqual(cx1Events[0].windows[0].remaining, 80, '19c CX-01 must skip non-codex bucket');
+
+    // CX-02a: 最新会话无额度时，自动回退到较早会话里的有效快照
+    const cx2Events = [];
+    const envCx2 = createIsolatedMonitor('s19-cx02a', { AgentMonitor, onChange: (e) => { if (e?.type === 'quota') cx2Events.push(e); } });
+    const cx2Dir = path.join(envCx2.m.paths.codex, 'sessions', '2026', '12', '05');
+    fs.mkdirSync(cx2Dir, { recursive: true });
+    const cx2Older = path.join(cx2Dir, 'rollout-0.jsonl');
+    const cx2Newer = path.join(cx2Dir, 'rollout-1.jsonl');
+    fs.writeFileSync(cx2Older, makeQuotaEv(baseNow - 12_000, 'codex', 76) + '\n', 'utf8');
+    fs.writeFileSync(cx2Newer, makeOfflineEvent(baseNow - 6_000, { type: 'task_started' }) + '\n', 'utf8');
+    setFileMtime(cx2Older, baseNow - 12_000);
+    setFileMtime(cx2Newer, baseNow - 6_000);
+    envCx2.m.emitFallbackQuota();
+    assert.strictEqual(cx2Events.length, 1);
+    assert.strictEqual(cx2Events[0].windows[0].remaining, 76, '19c CX-02a must scan older rollout when latest has no quota');
+
+    // CX-02b: 文件 mtime 新但 token_count 事件时间戳已过 7 天（45 天前）-> 拒绝发射旧快照
+    const cx3Events = [];
+    const envCx3 = createIsolatedMonitor('s19-cx02b', { AgentMonitor, onChange: (e) => { if (e?.type === 'quota') cx3Events.push(e); } });
+    const cx3File = path.join(envCx3.m.paths.codex, 'sessions', '2026', '12', '05', 'rollout-old.jsonl');
+    fs.mkdirSync(path.dirname(cx3File), { recursive: true });
+    fs.writeFileSync(cx3File, [makeQuotaEv(baseNow - 45 * 86400_000, 'codex', 10), makeOfflineEvent(baseNow - 5_000, { type: 'task_started' })].join('\n') + '\n', 'utf8');
+    setFileMtime(cx3File, baseNow - 5_000);
+    envCx3.m.emitFallbackQuota();
+    assert.strictEqual(cx3Events.length, 0, '19c CX-02b must reject >7d token_count even inside freshly modified file');
+
+    const promptEvents = [];
+    const prompt = createIsolatedMonitor('s19-prompt-identity', {
+      AgentMonitor, onChange: update => { if (update.type === 'work_status') promptEvents.push(update); }
+    });
+    const promptDbFile = path.join(prompt.agDb, 'conv-prompt.db');
+    const promptAt = baseNow - 20_000;
+    const readPrompt = at => {
+      const clock = Date.now;
+      Date.now = () => at;
+      try { prompt.m.scan(); } finally { Date.now = clock; }
+    };
+    writeAgDbFixture(promptDbFile, [{ idx: 28, step_type: 132, status: 2, metadata: askMetaBuf }], promptAt);
+    readPrompt(promptAt + 100);
+    const promptId = promptEvents[0]?.questionId;
+    assert.ok(promptId, 'DB-first question must publish a stable identity');
+    writeAgTranscriptFixture(prompt.agBrain, 'conv-prompt', [askRow], promptAt + 3000);
+    readPrompt(promptAt + 3100);
+    assert.strictEqual(promptEvents.at(-1)?.questionId, promptId, 'transcript handoff must preserve the question identity');
+    const publishedBeforeNewPrompt = promptEvents.length;
+    writeAgTranscriptFixture(prompt.agBrain, 'conv-prompt', [
+      askRow,
+      { step_index: 28, type: 'GENERIC', status: 'DONE' },
+      { ...askRow, step_index: 31 }
+    ], promptAt + 6000);
+    readPrompt(promptAt + 6100);
+    assert.strictEqual(promptEvents.length, publishedBeforeNewPrompt + 1, 'same wording with a new question must publish immediately');
+    assert.notStrictEqual(promptEvents.at(-1)?.questionId, promptId);
+    assert.strictEqual(promptEvents.at(-1)?.state, 'waiting');
+
+    const secondPromptId = promptEvents.at(-1).questionId;
+    writeAgDbFixture(promptDbFile, [{ idx: 36, step_type: 132, status: 2, metadata: askMetaBuf }], promptAt + 9000);
+    readPrompt(promptAt + 9100);
+    const dbNextPromptId = promptEvents.at(-1)?.questionId;
+    assert.notStrictEqual(dbNextPromptId, secondPromptId, 'a new DB-first question must outrank an older transcript question');
+    assert.strictEqual(promptEvents.at(-1)?.state, 'waiting');
+    writeAgTranscriptFixture(prompt.agBrain, 'conv-prompt', [
+      { ...askRow, step_index: 34, tool_calls: [{ name: 'run_command' }, ...askRow.tool_calls] }
+    ], promptAt + 12000);
+    readPrompt(promptAt + 12100);
+    assert.strictEqual(promptEvents.at(-1)?.questionId, dbNextPromptId, 'a question after another tool in the same planner row must keep its DB identity');
+
+    const linkedAsk = { ...askRow, tool_calls: [{ name: 'ask_question', id: 'pending-call' }] };
+    writeAgTranscriptFixture(envAg02.agBrain, 'conv-ag02', [
+      linkedAsk,
+      { step_index: 28, type: 'GENERIC', status: 'RUNNING', call_id: 'pending-call' }
+    ], baseNow);
+    assert.strictEqual(envAg02.m.checkAntigravity(baseNow + 100)?.state, 'waiting', 'an in-flight row with a call ID cannot close a question');
+
+    const validQuotaEvents = [];
+    const quotaClock = createIsolatedMonitor('s19-cx-time-order', {
+      AgentMonitor, onChange: event => { if (event.type === 'quota') validQuotaEvents.push(event); }
+    });
+    const quotaDir = path.join(quotaClock.m.paths.codex, 'sessions', '2026', '12', '05');
+    fs.mkdirSync(quotaDir, { recursive: true });
+    const untimedQuota = JSON.parse(makeQuotaEv(baseNow, 'codex', 5));
+    delete untimedQuota.timestamp;
+    const fallbackFile = path.join(quotaDir, 'rollout-valid.jsonl');
+    fs.writeFileSync(fallbackFile, [
+      makeQuotaEv(baseNow - 10_000, 'codex', 80),
+      makeQuotaEv(baseNow - 13_000, 'codex', 74)
+    ].join('\n') + '\n');
+    setFileMtime(fallbackFile, baseNow - 9000);
+    const invalidFile = path.join(quotaDir, 'rollout-invalid.jsonl');
+    fs.writeFileSync(invalidFile, [
+      makeQuotaEv(baseNow + 86400_000, 'codex', 2),
+      JSON.stringify(untimedQuota)
+    ].join('\n') + '\n');
+    setFileMtime(invalidFile, baseNow - 500);
+    for (let i = 0; i < 16; i++) {
+      const file = path.join(quotaDir, 'rollout-empty-' + i + '.jsonl');
+      const time = baseNow - 100 * (i + 1);
+      fs.writeFileSync(file, makeOfflineEvent(time, { type: 'task_started' }) + '\n');
+      setFileMtime(file, time);
+    }
+    quotaClock.m.emitFallbackQuota();
+    assert.strictEqual(validQuotaEvents[0]?.windows[0].remaining, 80, 'the newest valid event wins even after 16 empty files, future, untimed, and out-of-order events');
+
+    console.log('[PASS] Scenario 19: Antigravity question handoff, pending calls and Codex offline snapshot selection');
+  }
+
+  // Scenario 20: Antigravity question errors and DB-first questions in concurrent conversations.
+  {
+    const startedAt = Date.now() - 16_000;
+    const failedAt = startedAt + 4000;
+    const reportedResultAt = failedAt + 2500;
+    // Leave a full 2 s source-scan interval after the late result sample.
+    const resumedAt = reportedResultAt + 2500;
+    const ask = { step_index: 27, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'ask_question', id: 'choice' }] };
+    const failed = { step_index: 28, type: 'GENERIC', status: 'ERROR', call_id: 'choice' };
+    const nextTool = { step_index: 29, type: 'PLANNER_RESPONSE', status: 'RUNNING', tool_calls: [{ name: 'run_command' }] };
+    const questionStep = { idx: 28, step_type: 132, status: 2, metadata: { toolName: 'ask_question' } };
+
+    for (const mode of ['transcript-only', 'stale-db', 'db-only', 'db-reports-result']) {
+      const env = createIsolatedMonitor('s20-error-' + mode, { AgentMonitor });
+      const dbFile = path.join(env.agDb, 'question.db');
+      if (mode !== 'transcript-only') writeAgDbFixture(dbFile, [questionStep], startedAt);
+      if (mode !== 'db-only') writeAgTranscriptFixture(env.agBrain, 'question', [ask], startedAt);
+      assert.strictEqual(env.m.checkAntigravity(startedAt + 100)?.state, 'waiting');
+
+      if (mode === 'db-only') {
+        writeAgDbFixture(dbFile, [{ ...questionStep, status: 7 }], failedAt);
+      } else {
+        writeAgTranscriptFixture(env.agBrain, 'question', [ask, failed], failedAt);
+      }
+      const error = env.m.checkAntigravity(failedAt + 100);
+      assert.strictEqual(error?.state, 'error', mode + ': failed question must release waiting and show an error');
+      assert.strictEqual(error?.sessions?.[0]?.state, 'error', mode + ': session list must also release waiting');
+      assert.ok(!error?.questionId, mode + ': failed question must clear its waiting identity');
+      assert.notStrictEqual(error?.completion?.outcome, 'completed', mode + ': failure must not produce a success notification');
+
+      if (mode === 'db-reports-result') {
+        writeAgDbFixture(dbFile, [{ ...questionStep, status: 5 }], reportedResultAt);
+        assert.strictEqual(env.m.checkAntigravity(reportedResultAt + 100)?.state, 'error', 'same-step DB result must not override explicit transcript failure');
+      }
+
+      if (mode === 'db-only') {
+        writeAgDbFixture(dbFile, [{ idx: 29, step_type: 132, status: 2, metadata: { toolName: 'run_command' } }], resumedAt);
+      } else {
+        writeAgTranscriptFixture(env.agBrain, 'question', [ask, failed, nextTool], resumedAt);
+      }
+      const resumed = env.m.checkAntigravity(resumedAt + 100);
+      assert.strictEqual(resumed?.state, 'working', mode + ': later work must replace the error');
+      assert.strictEqual(resumed?.sessions?.[0]?.state, 'working');
+    }
+
+    const closed = createIsolatedMonitor('s20-error-hold-expired', { AgentMonitor });
+    writeAgTranscriptFixture(closed.agBrain, 'expired', [ask], startedAt);
+    writeAgDbFixture(path.join(closed.agDb, 'expired.db'), [{ ...questionStep, status: 7 }], failedAt);
+    assert.strictEqual(closed.m.checkAntigravity(failedAt + 100)?.state, 'error');
+    assert.strictEqual(closed.m.checkAntigravity(failedAt + 200_000), null, 'an old transcript question must not return after the DB error expires');
+
+    const updates = [];
+    const concurrent = createIsolatedMonitor('s20-concurrent-db-question', {
+      AgentMonitor, onChange: update => { if (update.type === 'work_status') updates.push(update); }
+    });
+    const scanAt = at => {
+      const clock = Date.now;
+      Date.now = () => at;
+      try { concurrent.m.scan(); } finally { Date.now = clock; }
+      return updates.at(-1);
+    };
+    writeAgTranscriptFixture(concurrent.agBrain, 'first', [ask], startedAt);
+    assert.strictEqual(scanAt(startedAt + 100)?.questionId, 'first:28');
+    writeAgDbFixture(path.join(concurrent.agDb, 'second.db'), [questionStep], failedAt);
+    const second = scanAt(failedAt + 100);
+    assert.strictEqual(second?.state, 'waiting');
+    assert.strictEqual(second?.questionId, 'second:28', 'a newer DB-only question must publish before its transcript arrives');
+    assert.ok(second?.agents?.antigravity?.sessions?.some(s => s.rawId === 'first' && s.state === 'waiting'), 'the first unanswered question must remain in the session list');
+
+    writeAgTranscriptFixture(concurrent.agBrain, 'first', [ask, { step_index: 28, type: 'GENERIC', status: 'RUNNING' }], failedAt + 2200);
+    assert.strictEqual(scanAt(failedAt + 2300)?.questionId, second.questionId, 'a rewrite of the older pending question must not displace the new question');
+
+    writeAgTranscriptFixture(concurrent.agBrain, 'second', [ask], resumedAt + 1200);
+    assert.strictEqual(scanAt(resumedAt + 1300)?.questionId, second.questionId, 'transcript handoff must preserve the notified question identity');
+
+    console.log('[PASS] Scenario 20: Antigravity question failure and concurrent DB-first notification');
   }
 
   console.log('\nAll assertions passed.');

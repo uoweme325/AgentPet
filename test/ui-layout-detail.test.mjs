@@ -2079,6 +2079,90 @@ try {
         $layout.cardHeight = [double]$BubbleBorder.ActualHeight
         $batchOne.fontLayouts += $layout
     }
+
+    # Case 24b: QT-01 (no double shadow on BubbleBorder in quote), QT-02 (no text/caret overlap at 140%), QT-03 (grapheme typewriter), AG-03 (waiting prompt switch alert)
+    $Config.Character = 'dragon'
+    $Config.FontScale = 1.4
+    $Config.BubbleScale = 1.3
+    Update-Theme
+    Update-FontScale
+    Update-BubbleScale
+    Set-ActiveBubblePanel 'quote'
+    Show-Bubble 0 -Force
+    Set-QuoteDisplayText '这个代码我已经完全理解了，但是token太少写不下。'
+    Pump-Wpf
+    $qt1BorderEffectNull = ($null -eq $BubbleBorder.Effect)
+    $qt1CloudEffectActive = ($null -ne $QuoteCloudPath.Effect)
+    $qt2TextRect = Get-RenderedBounds $QuoteText $sceneText
+    $qt2CaretRect = Get-RenderedBounds $QuoteHintBadge $sceneText
+    $qt2Overlap = $qt2TextRect.IntersectsWith($qt2CaretRect)
+    $qt3Emoji = '测试🐉✨完成'
+    $qt3Elems = Split-QuoteGraphemes $qt3Emoji
+    $qt3HasLoneSurrogate = $false
+    for ($gi = 1; $gi -le $qt3Elems.Count; $gi++) {
+        $part = -join $qt3Elems[0..($gi - 1)]
+        if ($part.Length -gt 0 -and [char]::IsHighSurrogate($part[$part.Length - 1])) { $qt3HasLoneSurrogate = $true }
+    }
+    $quoteWorkColors = foreach ($role in @('claude', 'dragon', 'gemini', 'deepseek', 'zcode')) {
+        $Config.Character = $role
+        Update-Theme
+        Set-ActiveBubblePanel 'quote'
+        $quoteAlpha = $BubbleBorder.Background.Color.A
+        Set-ActiveBubblePanel 'work'
+        [pscustomobject]@{
+            role = $role
+            quoteAlpha = $quoteAlpha
+            workColor = $BubbleBorder.Background.Color.ToString()
+            expected = (Get-CurrentTheme).BubbleBg
+        }
+    }
+    $complexEmoji = @(
+        ('一' + [char]::ConvertFromUtf32(0x1f469) + [char]0x200d + [char]::ConvertFromUtf32(0x1f4bb)),
+        ('一' + [char]::ConvertFromUtf32(0x1f44d) + [char]::ConvertFromUtf32(0x1f3fd)),
+        ('一' + [char]::ConvertFromUtf32(0x1f1e8) + [char]::ConvertFromUtf32(0x1f1f3))
+    )
+    $complexCounts = @($complexEmoji | ForEach-Object { @(Split-QuoteGraphemes $_).Count })
+    Set-ActiveBubblePanel 'quota'
+    Pump-Wpf
+    $qt1QuotaEffectRestored = ($null -ne $BubbleBorder.Effect)
+
+    $script:ag03AlertCount = 0
+    $origApproveFn = (Get-Item Function:\Play-ApproveSound).ScriptBlock
+    Set-Item Function:\Play-ApproveSound -Value { $script:ag03AlertCount++ }
+    try {
+        $ag03Now = [DateTime]::UtcNow
+        Apply-AgentStatus ([pscustomobject]@{ source='Antigravity'; rawId='ag03-a'; state='working'; at=([DateTimeOffset]$ag03Now).ToUnixTimeMilliseconds(); task='work-a' }) $ag03Now
+        Apply-AgentStatus ([pscustomobject]@{ source='Antigravity'; rawId='ag03-a.db'; state='waiting'; questionId='ag03-a:28'; at=([DateTimeOffset]$ag03Now.AddSeconds(1)).ToUnixTimeMilliseconds(); task='ask-a1' }) $ag03Now.AddSeconds(1)
+        $ag03AfterA1 = $script:ag03AlertCount
+        Apply-AgentStatus ([pscustomobject]@{ source='Antigravity'; rawId='ag03-a'; state='waiting'; questionId='ag03-a:28'; at=([DateTimeOffset]$ag03Now.AddSeconds(3)).ToUnixTimeMilliseconds(); task='ask-a1'; taskDetail='transcript detail' }) $ag03Now.AddSeconds(3)
+        $ag03AfterA1Hb = $script:ag03AlertCount
+        Apply-AgentStatus ([pscustomobject]@{ source='Antigravity'; rawId='ag03-b'; state='waiting'; questionId='ag03-b:15'; at=([DateTimeOffset]$ag03Now.AddSeconds(5)).ToUnixTimeMilliseconds(); task='ask-b1' }) $ag03Now.AddSeconds(5)
+        $ag03AfterB1 = $script:ag03AlertCount
+        Apply-AgentStatus ([pscustomobject]@{ source='Antigravity'; rawId='ag03-b'; state='waiting'; questionId='ag03-b:19'; at=([DateTimeOffset]$ag03Now.AddSeconds(7)).ToUnixTimeMilliseconds(); task='ask-b1' }) $ag03Now.AddSeconds(7)
+        $ag03AfterB2 = $script:ag03AlertCount
+        Apply-AgentStatus ([pscustomobject]@{ source='Antigravity'; rawId='ag03-b'; state='working'; at=([DateTimeOffset]$ag03Now.AddSeconds(9)).ToUnixTimeMilliseconds(); task='work-b' }) $ag03Now.AddSeconds(9)
+    } finally {
+        Set-Item Function:\Play-ApproveSound -Value $origApproveFn
+        Apply-AgentStatus ([pscustomobject]@{ state='idle' })
+    }
+    $batchOne.quoteAndAlertFixes = [ordered]@{
+        qt1BorderEffectNull = $qt1BorderEffectNull
+        qt1CloudEffectActive = $qt1CloudEffectActive
+        qt1QuotaEffectRestored = $qt1QuotaEffectRestored
+        qt2Overlap = $qt2Overlap
+        qt3ElementCount = $qt3Elems.Count
+        qt3HasLoneSurrogate = $qt3HasLoneSurrogate
+        nativeGraphemesAvailable = ($null -ne [AgentPetNative]::SplitTextElements('a'))
+        complexEmojiCounts = @($complexCounts)
+        quoteWorkColors = @($quoteWorkColors)
+        ag03Alerts = @($ag03AfterA1, $ag03AfterA1Hb, $ag03AfterB1, $ag03AfterB2)
+    }
+    $Config.Character = 'claude'
+    $Config.FontScale = 1.0
+    $Config.BubbleScale = 1.0
+    Update-Theme
+    Update-FontScale
+    Update-BubbleScale
     foreach ($testBubbleScale in @(0.8, 1.0, 1.3)) {
         $Config.BubbleScale = $testBubbleScale
         Update-BubbleScale
@@ -2156,7 +2240,10 @@ try {
         Measure-AppliedContrast 'ShortBar' $ShortBar.Background.Color $ShortTrack.Background.Color $testCardColor 3
         Measure-AppliedContrast 'WeekBar' $WeekBar.Background.Color $WeekTrack.Background.Color $testCardColor 3
         Set-ActiveBubblePanel 'quote'
-        Measure-AppliedContrast 'QuoteSpeaker' $QuoteSpeaker.Foreground.Color $testCardColor $testCardColor 4.5
+        $quotePlateBg = if ($QuoteNameplate -and $QuoteNameplate.Background) { $QuoteNameplate.Background.Color } else { $testCardColor }
+        $quoteCloudBg = if ($QuoteCloudPath -and $QuoteCloudPath.Fill) { $QuoteCloudPath.Fill.Color } else { $testCardColor }
+        Measure-AppliedContrast 'QuoteSpeaker' $QuoteSpeaker.Foreground.Color $quotePlateBg $testCardColor 4.5
+        Measure-AppliedContrast 'QuoteText' $QuoteText.Foreground.Color $quoteCloudBg $quoteCloudBg 4.5
         Set-ActiveBubblePanel 'deepseek'
         Apply-BalanceObject $okBal
         Pump-Wpf
@@ -3441,8 +3528,7 @@ try {
     assert.equal(batchOne.panelAfterBlankClick, 'quota', 'Case 24: clicking the bubble background must still cycle');
     assert.equal(batchOne.liveFontSwitches.length, 8);
     for (const c of batchOne.liveFontSwitches) {
-      const padding = c.panel === 'quota' ? 0 : c.font >= 1.3 ? 4 : 8;
-      assert.equal(c.padding, padding, `Case 24: same-panel padding must sync at once (${JSON.stringify(c)})`);
+      assert.equal(c.padding, 0, `Case 24: same-panel padding must sync at once (${JSON.stringify(c)})`);
       assert.equal(c.activePanel, c.panel, 'Case 24: font preview must stay on the current panel');
       assert.equal(c.moved, false, 'Case 24: font preview must keep the same anchor');
     }
@@ -3458,6 +3544,20 @@ try {
       assert.ok(c.width >= 24 - 0.01 && c.height >= 24 - 0.01, `Case 24: refresh needs 24 × 24 rendered DIPs (${JSON.stringify(c)})`);
       assert.ok(c.cornersHit, `Case 24: refresh transparent corners must be clickable (${JSON.stringify(c)})`);
     }
+    const qaf = batchOne.quoteAndAlertFixes;
+    assert.equal(qaf.quoteWorkColors.length, 5);
+    for (const color of qaf.quoteWorkColors) {
+      assert.equal(color.quoteAlpha, 0, 'quote foreground needs a transparent content host');
+      assert.strictEqual(color.workColor.toUpperCase(), color.expected.toUpperCase(), 'work must restore the opaque theme background for ' + color.role);
+    }
+    assert.equal(qaf.qt1BorderEffectNull, true, 'Case 24b QT-01: BubbleBorder.Effect must be null in quote mode');
+    assert.equal(qaf.qt1CloudEffectActive, true, 'Case 24b QT-01: QuoteCloudPath.Effect must stay active');
+    assert.equal(qaf.qt1QuotaEffectRestored, true, 'Case 24b QT-01: BubbleBorder.Effect must restore on quota mode');
+    assert.equal(qaf.qt2Overlap, false, 'Case 24b QT-02: 140% Dragon #10 text and ▼ button must not intersect');
+    assert.equal(qaf.qt3HasLoneSurrogate, false, 'Case 24b QT-03: grapheme typewriter must never split surrogate pairs');
+    assert.equal(qaf.qt3ElementCount, 6, 'Case 24b QT-03: emoji string must split into 6 whole graphemes');
+    assert.deepEqual(qaf.complexEmojiCounts, qaf.nativeGraphemesAvailable ? [2, 2, 2] : [1, 1, 1], 'Case 24b QT-03: joined, toned, and flag emoji must stay whole');
+    assert.deepEqual(qaf.ag03Alerts, [1, 1, 2, 3], 'Case 24b AG-03: waiting alerts must dedupe heartbeats and fire on cross/same-session new questions');
 
     // Cases 25 and 26 check the applied WPF brushes and user interaction paths.
     function parseWpfColor(value) {
