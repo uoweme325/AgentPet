@@ -6,6 +6,9 @@ import { spawnSync } from 'node:child_process';
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const tests = [
   path.join(testDir, 'balance-stale.test.mjs'),
+  path.join(testDir, 'claude-quota.test.mjs'),
+  path.join(testDir, 'claude-session.test.mjs'),
+  path.join(testDir, 'utility-features.test.mjs'),
   path.join(testDir, 'port-cache.test.mjs'),
   path.join(testDir, 'state-machine.test.mjs'),
   path.join(testDir, 'dsh-approval.test.mjs'),
@@ -20,7 +23,7 @@ const tests = [
 // Windows suites can launch several PowerShell/Node children sequentially.
 const suiteTimeoutsMs = {
   'state-machine.test.mjs': 150_000,
-  'ui-layout-detail.test.mjs': 90_000,
+  'ui-layout-detail.test.mjs': 150_000,
   'exit-code.test.mjs': 720_000
 };
 

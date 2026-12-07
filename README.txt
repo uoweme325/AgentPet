@@ -1,4 +1,4 @@
-AgentPet v1.7.0 · 智能桌宠使用说明
+AgentPet v2.0.0 · 智能桌宠使用说明
 
 1. 启动程序：
    直接双击运行「启动 AgentPet.bat」即可唤起。
@@ -10,8 +10,9 @@ AgentPet v1.7.0 · 智能桌宠使用说明
    右键桌宠点击「退出」，或双击「退出 AgentPet.bat」。
 
 4. 核心功能：
-   - 自动联动反重力 (Antigravity)、Codex、DSH 等 Agent 的工作状态。
-   - 实时查看 Codex 额度与 DeepSeek 官方 API 账户余额。
-   - 气泡空白处点击可在 Codex 额度、DeepSeek 余额与闲聊台词间轮播。
-   - 右键自由切换角色（小克、白龙、双子、大肥鱼、智谱娘）、缩放比例与气泡默认偏好。
+   - 自动联动反重力 (Antigravity)、Codex、DSH 与 Claude Code 的工作状态。在「等待回答 / 等待确认」或单任务「任务完成」时点击气泡，可切回对应 Agent 窗口（支持还原最小化与唤醒托盘隐藏窗口）。
+   - 实时查看 Codex 额度、Claude 订阅额度（自动读取本机 Claude Code 凭证）与 DeepSeek 官方 API 账户余额。
+   - 气泡空白处点击可在已启用的 Codex 额度、Claude 额度、DeepSeek 余额与闲聊台词间轮播。
+   - 托盘与右键菜单支持自由切换角色（小克、白龙、双子、大肥鱼、智谱娘）、缩放比例和默认看板。
+   - 托盘「系统设置」子菜单提供「开机自启」和「检查更新」。「开机自启」与「开机自启设置 (可选).bat」共用设置。
    - 联动 DeepSeek Harness (DSH) 宿主查询余额，无需配置环境变量。

@@ -1,7 +1,7 @@
 ﻿Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Drawing, System.Windows.Forms
 
 $ErrorActionPreference = 'Continue'
-$script:AppVersion = "1.7.0"
+$script:AppVersion = "2.0.0"
 $BaseDir = if ($PSScriptRoot) { $PSScriptRoot } elseif ($MyInvocation.MyCommand.Path) { Split-Path -Parent $MyInvocation.MyCommand.Path } else { (Get-Location).Path }
 
 # ============================================================================
@@ -70,6 +70,12 @@ $ConfigBakPath = Join-Path $BaseDir "config.json.bak"
 $RuntimeStatusPath = Join-Path $BaseDir "runtime-status.json"
 $RuntimeQuotaPath = Join-Path $BaseDir "runtime-quota.json"
 $RefreshFlagPath = Join-Path $BaseDir "refresh-quota.flag"
+$RuntimeClaudeQuotaPath = if ($env:AGENTPET_CLAUDE_QUOTA_FILE -and -not [string]::IsNullOrWhiteSpace($env:AGENTPET_CLAUDE_QUOTA_FILE)) {
+    $env:AGENTPET_CLAUDE_QUOTA_FILE
+} else {
+    Join-Path $BaseDir "runtime-claude-quota.json"
+}
+$RefreshClaudeQuotaFlagPath = Join-Path $BaseDir "refresh-claude-quota.flag"
 $RuntimeBalancePath = Join-Path $BaseDir "runtime-balance.json"
 $RefreshBalanceFlagPath = Join-Path $BaseDir "refresh-balance.flag"
 $MonitorScript = Join-Path (Join-Path $BaseDir "runtime") "agent-monitor.mjs"
@@ -128,11 +134,16 @@ try {
 $NativeCode = @"
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Text;
 using System.Runtime.InteropServices;
 
 public static class AgentPetNative {
+    public const int GWL_STYLE = -16;
     public const int GWL_EXSTYLE = -20;
+    public const int WS_MINIMIZEBOX = 0x00020000;
+    public const int WS_THICKFRAME = 0x00040000;
+    public const int WS_CAPTION = 0x00C00000;
     public const int GWLP_HWNDPARENT = -8;
     public const int WS_EX_TOPMOST = 0x00000008;
     public const int WS_EX_TOOLWINDOW = 0x00000080;
@@ -392,6 +403,219 @@ public static class AgentPetNative {
         } catch {}
         return null;
     }
+
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+    [DllImport("user32.dll")]
+    public static extern int GetWindowTextLength(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("kernel32.dll")]
+    public static extern uint GetCurrentThreadId();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool QueryFullProcessImageName(IntPtr hProcess, int dwFlags, StringBuilder lpExeName, ref int lpdwSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+
+    private static string GetProcessImagePath(uint pid) {
+        IntPtr handle = IntPtr.Zero;
+        try {
+            handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (handle == IntPtr.Zero) return "";
+            int capacity = 1024;
+            var sb = new StringBuilder(capacity);
+            if (QueryFullProcessImageName(handle, 0, sb, ref capacity)) {
+                return sb.ToString();
+            }
+        } catch {} finally {
+            if (handle != IntPtr.Zero) CloseHandle(handle);
+        }
+        return "";
+    }
+
+    [DllImport("user32.dll")]
+    public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+    [DllImport("user32.dll")]
+    public static extern bool BringWindowToTop(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern bool AllowSetForegroundWindow(uint dwProcessId);
+
+    [DllImport("user32.dll")]
+    public static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
+
+    public const int SW_RESTORE = 9;
+
+    public class TopWindowInfo {
+        public IntPtr Hwnd;
+        public int ProcessId;
+        public string ProcessName;
+        public string ProcessPath;
+        public string Title;
+        public bool IsVisible;
+    }
+
+    public static TopWindowInfo[] EnumerateVisibleTopWindows(int excludePid) {
+        var list = new List<TopWindowInfo>();
+        try {
+            EnumWindows((hWnd, lParam) => {
+                try {
+                    if (hWnd == IntPtr.Zero || !IsWindowVisible(hWnd)) return true;
+                    int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
+                    if ((exStyle & WS_EX_TOOLWINDOW) != 0) return true;
+                    int cloak = 0;
+                    if (!IsIconic(hWnd) && DwmGetWindowAttribute(hWnd, 14, out cloak, 4) == 0 && cloak != 0) return true;
+                    int len = GetWindowTextLength(hWnd);
+                    if (len <= 0) return true;
+                    uint pid = 0;
+                    GetWindowThreadProcessId(hWnd, out pid);
+                    if (pid == 0 || (int)pid == excludePid) return true;
+                    StringBuilder sb = new StringBuilder(len + 1);
+                    GetWindowText(hWnd, sb, sb.Capacity);
+                    string title = sb.ToString();
+                    if (String.IsNullOrWhiteSpace(title)) return true;
+                    string procName = "";
+                    try {
+                        using (var proc = Process.GetProcessById((int)pid)) {
+                            procName = proc.ProcessName ?? "";
+                        }
+                    } catch {}
+                    string procPath = GetProcessImagePath(pid);
+                    list.Add(new TopWindowInfo {
+                        Hwnd = hWnd,
+                        ProcessId = (int)pid,
+                        ProcessName = procName,
+                        ProcessPath = procPath,
+                        Title = title,
+                        IsVisible = true
+                    });
+                } catch {}
+                return true;
+            }, IntPtr.Zero);
+        } catch {}
+        return list.ToArray();
+    }
+
+    public static TopWindowInfo[] EnumerateHiddenAppTopWindows(int excludePid) {
+        var list = new List<TopWindowInfo>();
+        try {
+            EnumWindows((hWnd, lParam) => {
+                try {
+                    if (hWnd == IntPtr.Zero) return true;
+                    bool isVis = IsWindowVisible(hWnd);
+                    int cloak = 0;
+                    bool isCloaked = (DwmGetWindowAttribute(hWnd, 14, out cloak, 4) == 0 && cloak != 0);
+                    if (isVis && !isCloaked) return true;
+                    if (GetWindow(hWnd, GW_OWNER) != IntPtr.Zero) return true;
+                    int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
+                    if ((exStyle & WS_EX_TOOLWINDOW) != 0) return true;
+                    int style = GetWindowLong(hWnd, GWL_STYLE);
+                    if ((style & (WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX)) == 0) return true;
+                    int len = GetWindowTextLength(hWnd);
+                    if (len <= 0) return true;
+                    uint pid = 0;
+                    GetWindowThreadProcessId(hWnd, out pid);
+                    if (pid == 0 || (int)pid == excludePid) return true;
+                    StringBuilder sb = new StringBuilder(len + 1);
+                    GetWindowText(hWnd, sb, sb.Capacity);
+                    string title = sb.ToString();
+                    if (String.IsNullOrWhiteSpace(title)) return true;
+                    string procName = "";
+                    try {
+                        using (var proc = Process.GetProcessById((int)pid)) {
+                            procName = proc.ProcessName ?? "";
+                        }
+                    } catch {}
+                    string procPath = GetProcessImagePath(pid);
+                    list.Add(new TopWindowInfo {
+                        Hwnd = hWnd,
+                        ProcessId = (int)pid,
+                        ProcessName = procName,
+                        ProcessPath = procPath,
+                        Title = title,
+                        IsVisible = isVis
+                    });
+                } catch {}
+                return true;
+            }, IntPtr.Zero);
+        } catch {}
+        return list.ToArray();
+    }
+
+    private static bool IsTargetForeground(IntPtr hwnd, uint targetPid) {
+        IntPtr curFg = GetForegroundWindow();
+        if (curFg == IntPtr.Zero) return false;
+        if (curFg == hwnd) return true;
+        uint curFgPid = 0;
+        GetWindowThreadProcessId(curFg, out curFgPid);
+        return targetPid != 0 && curFgPid == targetPid;
+    }
+
+    public static bool FocusWindow(IntPtr hwnd) {
+        if (hwnd == IntPtr.Zero) return false;
+        try {
+            if (IsIconic(hwnd)) {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            IntPtr fg = GetForegroundWindow();
+            uint fgPid = 0;
+            uint fgThread = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out fgPid) : 0;
+            uint curThread = GetCurrentThreadId();
+            uint targetPid = 0;
+            uint targetThread = GetWindowThreadProcessId(hwnd, out targetPid);
+
+            bool attachedFg = false;
+            bool attachedTarget = false;
+            try {
+                if (fgThread != 0 && fgThread != curThread) {
+                    attachedFg = AttachThreadInput(curThread, fgThread, true);
+                }
+                if (targetThread != 0 && targetThread != curThread && targetThread != fgThread) {
+                    attachedTarget = AttachThreadInput(curThread, targetThread, true);
+                }
+                if (targetPid != 0) {
+                    AllowSetForegroundWindow(targetPid);
+                }
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
+                if (!IsTargetForeground(hwnd, targetPid)) {
+                    // WS_EX_NOACTIVATE pets do not hold foreground lock; SwitchToThisWindow (Alt-Tab path) reliably restores & activates Electron/Chromium windows.
+                    SwitchToThisWindow(hwnd, true);
+                }
+                if (!IsTargetForeground(hwnd, targetPid)) {
+                    // Gentle Z-order nudge fallback
+                    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                    SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                    BringWindowToTop(hwnd);
+                    SetForegroundWindow(hwnd);
+                }
+                return IsTargetForeground(hwnd, targetPid);
+            } finally {
+                if (attachedTarget) AttachThreadInput(curThread, targetThread, false);
+                if (attachedFg) AttachThreadInput(curThread, fgThread, false);
+            }
+        } catch {
+            return false;
+        }
+    }
 }
 "@
 Add-Type -TypeDefinition $NativeCode -ReferencedAssemblies WindowsBase
@@ -410,7 +634,7 @@ $DefaultConfig = [ordered]@{
     Topmost           = $true
     SleepSeconds      = 60
     AutoQuoteMinutes  = 3          # 0 = off, else minutes between random idle quotes
-    BubbleMode             = "quota"    # "quota", "deepseek", or "quote"
+    BubbleMode             = "quota"    # "quota", "claude", "deepseek", or "quote"
     QuotaStampStyle        = "embossed" # "embossed" or "lineart"
     TrayEnabled            = $true       # show a notification-area icon
     StartHidden            = $false      # start with the pet hidden but tray available
@@ -422,11 +646,17 @@ $DefaultConfig = [ordered]@{
     QuietHoursStart                      = "23:00"
     QuietHoursEnd                        = "08:00"
     AntigravityTranscriptCompleteEnabled = $true
+    CodexTaskCompleteEnabled             = $true
+    DshTaskCompleteEnabled               = $true
+    ClaudeTaskCompleteEnabled            = $true
     LowBalanceAlertEnabled = $true
     LowBalanceCnyThreshold = 5.0
+    CodexQuotaEnabled         = $true    # enable Codex quota display & polling
     DeepSeekBalanceEnabled    = $true    # enable DeepSeek balance via DSH host
+    ClaudeQuotaEnabled        = $true    # enable Claude subscription quota via local Claude Code OAuth credentials
     DshPort                   = 0        # 0 = auto discover
     DshBaseUrl                = ""       # optional explicit loopback base url
+    ClickBubbleOpensAgent     = $true
     HoverDetailsEnabled       = $false   # disabled by default; explicit toggle shows task detail card
     Left                   = -1
     Top                    = -1
@@ -456,6 +686,24 @@ function Save-Config {
         if (Test-Path $tmpPath) {
             Remove-Item -Path $tmpPath -Force -ErrorAction SilentlyContinue
         }
+    }
+}
+
+function Test-BubbleModeEnabled([string]$mode) {
+    switch ($mode) {
+        "quota"    { return ($Config.CodexQuotaEnabled -ne $false) }
+        "claude"   { return ($Config.ClaudeQuotaEnabled -ne $false) }
+        "deepseek" { return ($Config.DeepSeekBalanceEnabled -ne $false) }
+        "quote"    { return $true }
+        default    { return $false }
+    }
+}
+
+function Get-ValidDefaultBubbleMode {
+    $mode = [string]$Config.BubbleMode
+    if (Test-BubbleModeEnabled $mode) { return $mode }
+    foreach ($fallback in @("quota", "claude", "deepseek", "quote")) {
+        if (Test-BubbleModeEnabled $fallback) { return $fallback }
     }
 }
 
@@ -506,9 +754,10 @@ function Load-Config {
     } else {
         Save-Config
     }
-    if ($Config.BubbleMode -notin @("quota", "deepseek", "quote")) {
-        $Config.BubbleMode = "quota"
-    }
+    $Config.CodexQuotaEnabled = ($Config.CodexQuotaEnabled -ne $false)
+    $Config.ClaudeQuotaEnabled = ($Config.ClaudeQuotaEnabled -ne $false)
+    $Config.DeepSeekBalanceEnabled = ($Config.DeepSeekBalanceEnabled -ne $false)
+    $Config.BubbleMode = Get-ValidDefaultBubbleMode
     $Config.HoverDetailsEnabled = [bool]$Config.HoverDetailsEnabled
     # Tray disable switch was removed from the UI, so ensure TrayEnabled always self-heals on load.
     $Config.TrayEnabled = $true
@@ -516,6 +765,9 @@ function Load-Config {
     $Config.MuteTaskSoundWhenHidden = ($Config.MuteTaskSoundWhenHidden -ne $false)
     $Config.QuietHoursEnabled = [bool]$Config.QuietHoursEnabled
     $Config.AntigravityTranscriptCompleteEnabled = [bool]$Config.AntigravityTranscriptCompleteEnabled
+    $Config.CodexTaskCompleteEnabled = ($Config.CodexTaskCompleteEnabled -ne $false)
+    $Config.DshTaskCompleteEnabled = ($Config.DshTaskCompleteEnabled -ne $false)
+    $Config.ClaudeTaskCompleteEnabled = ($Config.ClaudeTaskCompleteEnabled -ne $false)
     if ($null -eq $Config.QuietHoursStart -or [string]::IsNullOrWhiteSpace([string]$Config.QuietHoursStart)) {
         $Config.QuietHoursStart = "23:00"
     }
@@ -776,6 +1028,7 @@ $WorkBodyArea         = $Window.FindName("WorkBodyArea")
 $WorkBodyWatermark    = $Window.FindName("WorkBodyWatermark")
 $WorkContentGroup     = $Window.FindName("WorkContentGroup")
 $WorkTask             = $Window.FindName("WorkTask")
+$WorkFocusFeedbackText = $Window.FindName("WorkFocusFeedbackText")
 
 $QuotaPanel       = $Window.FindName("QuotaPanel")
 $QuotaStubColumn  = $Window.FindName("QuotaStubColumn")
@@ -1044,6 +1297,63 @@ $DeepSeekMsgRightHint    = $Window.FindName("DeepSeekMsgRightHint")
 $DeepSeekFooterGrid      = $Window.FindName("DeepSeekFooterGrid")
 $DeepSeekFooterLeft      = $Window.FindName("DeepSeekFooterLeft")
 $DeepSeekFooterRight     = $Window.FindName("DeepSeekFooterRight")
+
+# Bind Claude Quota Panel Controls (Evo 1 Concentric Ring + Scheme B Weekly-Only)
+$ClaudeQuotaPanel        = $Window.FindName("ClaudeQuotaPanel")
+$ClaudeQuotaHeaderBanner = $Window.FindName("ClaudeQuotaHeaderBanner")
+$ClaudeHeaderGradStop0   = $Window.FindName("ClaudeHeaderGradStop0")
+$ClaudeHeaderGradStop1   = $Window.FindName("ClaudeHeaderGradStop1")
+$ClaudeQuotaHeaderGrid   = $Window.FindName("ClaudeQuotaHeaderGrid")
+$ClaudeQuotaIcon         = $Window.FindName("ClaudeQuotaIcon")
+$ClaudeQuotaHeader       = $Window.FindName("ClaudeQuotaHeader")
+$ClaudePlanBadge         = $Window.FindName("ClaudePlanBadge")
+$ClaudePlanText          = $Window.FindName("ClaudePlanText")
+$ClaudeStatusChip        = $Window.FindName("ClaudeStatusChip")
+$ClaudeStatusChipText    = $Window.FindName("ClaudeStatusChipText")
+$ClaudeUpdatedText       = $Window.FindName("ClaudeUpdatedText")
+$ClaudeRetryFeedbackText = $Window.FindName("ClaudeRetryFeedbackText")
+$RefreshClaudeQuotaBtn   = $Window.FindName("RefreshClaudeQuotaBtn")
+$ClaudeQuotaRibbon       = $Window.FindName("ClaudeQuotaRibbon")
+$ClaudeQuotaBodyHost     = $Window.FindName("ClaudeQuotaBodyHost")
+$ClaudeDualView          = $Window.FindName("ClaudeDualView")
+$ClaudeDualCanvas        = $Window.FindName("ClaudeDualCanvas")
+$ClaudeDualOuterTrack    = $Window.FindName("ClaudeDualOuterTrack")
+$ClaudeDualOuterArc      = $Window.FindName("ClaudeDualOuterArc")
+$ClaudeDualInnerTrack    = $Window.FindName("ClaudeDualInnerTrack")
+$ClaudeDualInnerArc      = $Window.FindName("ClaudeDualInnerArc")
+$ClaudeDualStamp         = $Window.FindName("ClaudeDualStamp")
+$Claude5hDot             = $Window.FindName("Claude5hDot")
+$Claude5hLabel           = $Window.FindName("Claude5hLabel")
+$Claude5hReset           = $Window.FindName("Claude5hReset")
+$Claude5hPct             = $Window.FindName("Claude5hPct")
+$ClaudeDualDivider       = $Window.FindName("ClaudeDualDivider")
+$Claude7dDot             = $Window.FindName("Claude7dDot")
+$Claude7dLabel           = $Window.FindName("Claude7dLabel")
+$Claude7dReset           = $Window.FindName("Claude7dReset")
+$Claude7dPct             = $Window.FindName("Claude7dPct")
+$ClaudeWeeklyView        = $Window.FindName("ClaudeWeeklyView")
+$ClaudeWeeklyCanvas      = $Window.FindName("ClaudeWeeklyCanvas")
+$ClaudeWeeklyFill        = $Window.FindName("ClaudeWeeklyFill")
+$ClaudeWeeklyTrack       = $Window.FindName("ClaudeWeeklyTrack")
+$ClaudeWeeklyArc         = $Window.FindName("ClaudeWeeklyArc")
+$ClaudeWeeklyStamp       = $Window.FindName("ClaudeWeeklyStamp")
+$ClaudeWeeklyLabel       = $Window.FindName("ClaudeWeeklyLabel")
+$ClaudeWeeklyPct         = $Window.FindName("ClaudeWeeklyPct")
+$ClaudeWeeklyBarTrack    = $Window.FindName("ClaudeWeeklyBarTrack")
+$ClaudeWeeklyBarFillCol  = $Window.FindName("ClaudeWeeklyBarFillCol")
+$ClaudeWeeklyBarRemCol   = $Window.FindName("ClaudeWeeklyBarRemCol")
+$ClaudeWeeklyBarFill     = $Window.FindName("ClaudeWeeklyBarFill")
+$ClaudeWeeklyBarStop0    = $Window.FindName("ClaudeWeeklyBarStop0")
+$ClaudeWeeklyBarStop1    = $Window.FindName("ClaudeWeeklyBarStop1")
+$ClaudeWeeklyReset       = $Window.FindName("ClaudeWeeklyReset")
+$ClaudeWeeklyCountdown   = $Window.FindName("ClaudeWeeklyCountdown")
+$ClaudeEmptyView         = $Window.FindName("ClaudeEmptyView")
+$ClaudeEmptyRing         = $Window.FindName("ClaudeEmptyRing")
+$ClaudeEmptyStamp        = $Window.FindName("ClaudeEmptyStamp")
+$ClaudeEmptyTitle        = $Window.FindName("ClaudeEmptyTitle")
+$ClaudeEmptySub          = $Window.FindName("ClaudeEmptySub")
+$ClaudeQuotaFooter       = $Window.FindName("ClaudeQuotaFooter")
+$ClaudeFooterText        = $Window.FindName("ClaudeFooterText")
 $script:deepSeekTimeoutLayout = $false
 $script:deepSeekSnapshotLabelActive = $false
 
@@ -1458,6 +1768,18 @@ function Apply-WorkVisualStyle([string]$state, $theme) {
     if ($WorkHeader) {
         try { $WorkHeader.Foreground = $BrushConv.ConvertFromString($sv.HeaderColor) } catch {}
     }
+    if ($WorkStatusPanel) {
+        $jumpTarget = if ($Config.ClickBubbleOpensAgent -ne $false -and $state -in @("waiting", "approval", "success", "done") -and
+            (Get-Command Resolve-WaitingAgentTarget -ErrorAction SilentlyContinue)) {
+            Resolve-WaitingAgentTarget $script:lastWorkStatusObj
+        } else { $null }
+        $WorkStatusPanel.Cursor = if ($jumpTarget) { [System.Windows.Input.Cursors]::Hand } else { [System.Windows.Input.Cursors]::Arrow }
+        if ($jumpTarget) {
+            $WorkStatusPanel.ToolTip = "点击切回 $($jumpTarget.DisplayName) 窗口"
+        } else {
+            $WorkStatusPanel.ToolTip = $null
+        }
+    }
     return $sv
 }
 
@@ -1603,7 +1925,7 @@ function Update-Theme {
         if ($WorkTask.Text -cne $nextWorkText) { $WorkTask.Text = $nextWorkText }
     }
     $activeWorkState = if ($script:currentBubblePanel -eq "work" -and $script:lastAgentState) { $script:lastAgentState } else { "working" }
-    if ($script:currentBubblePanel -notin @("quota", "quote")) {
+    if ($script:currentBubblePanel -notin @("quota", "claude", "quote")) {
         [void](Apply-WorkVisualStyle $activeWorkState $t)
     }
     if ($script:currentBubblePanel -eq "work" -and $WorkStatusPanel -and $WorkStatusPanel.Visibility -eq [System.Windows.Visibility]::Visible) {
@@ -1622,6 +1944,12 @@ function Update-Theme {
     $ShortQuotaStamp.Source = $stamp
     $WorkBodyWatermark.Source = $stamp
     if ($QuoteStampWatermark) { $QuoteStampWatermark.Source = $stamp }
+    if ($ClaudeDualStamp)     { $ClaudeDualStamp.Source = $stamp }
+    if ($ClaudeWeeklyStamp)   { $ClaudeWeeklyStamp.Source = $stamp }
+    if ($ClaudeEmptyStamp)    { $ClaudeEmptyStamp.Source = $stamp }
+    if ($ClaudeQuotaIcon -and $script:AgentIcons -and $script:AgentIcons.ContainsKey("claude")) {
+        $ClaudeQuotaIcon.Source = $script:AgentIcons["claude"]
+    }
     $QuotaSourceIcon.Source = $script:AgentIcons["codex"]
     $QuotaHeader.Foreground      = $accentBrush
     $QuotaPlanBadge.Background   = $badgeBg
@@ -1651,6 +1979,9 @@ function Update-Theme {
     Sync-QuoteBubbleChrome $t
 
     Set-DeepSeekThemeColors $t $accentBrush $subBrush $mutedBrush $bodyBrush $pctBrush $badgeBg $badgeFg
+    if (Get-Command Set-ClaudeQuotaThemeColors -ErrorAction SilentlyContinue) {
+        Set-ClaudeQuotaThemeColors $t $accentBrush $subBrush $mutedBrush $bodyBrush $badgeBg $badgeFg
+    }
 
     Update-QuotaColors
     Update-DetailWindowTheme
@@ -2197,6 +2528,7 @@ function Update-FontScale {
         $QuoteStampWatermark.Opacity = if ($fs -ge 1.30) { 0.24 } else { 0.44 }
     }
     Sync-DeepSeekFontScale
+    if (Get-Command Sync-ClaudeQuotaFontScale -ErrorAction SilentlyContinue) { Sync-ClaudeQuotaFontScale }
     if ($script:currentBubblePanel -in @("quote", "quota")) {
         Sync-BubbleGeometryAndAnchor
     } else {
@@ -2652,6 +2984,12 @@ function Get-AgentSourceStyle([string]$rawSource) {
             return @{
                 Key = "codex"; Label = "Codex"
                 Foreground = "#FF0F766E"; Background = "#DDFFFFFF"; DetailBackground = "#FFEBF8F3"; BorderBrush = "#FFAFE1CD"
+            }
+        }
+        "claude" {
+            return @{
+                Key = "claude"; Label = "Claude Code"
+                Foreground = "#FFC24800"; Background = "#DDFFFFFF"; DetailBackground = "#FFFFF3E6"; BorderBrush = "#FFF5B982"
             }
         }
         default {
@@ -3241,7 +3579,7 @@ function Update-DetailWindowContent($stObj) {
     $coopNames = @()
     if ($stObj.agents) {
         $activeWorkStates = @("working", "thinking", "waiting", "approval", "stalled")
-        foreach ($k in @("antigravity", "codex", "dsh")) {
+        foreach ($k in @("antigravity", "codex", "dsh", "claude")) {
             if ($k -eq $agentKey) { continue }
             $sub = $stObj.agents.$k
             if ($sub -and $sub.state -and ($activeWorkStates -contains [string]$sub.state)) {
@@ -3945,7 +4283,62 @@ function Show-ScalePreviewBubble {
     Show-Bubble -HoldSeconds 5.5 -Force
 }
 
-function Start-UserBubbleInspection([ValidateSet('quota', 'deepseek')][string]$mode) {
+$script:soloCompletionUntil = $null
+$script:workFocusFeedbackUntil = $null
+$script:workFocusFeedbackKey = ""
+$script:claudeRetryFeedbackUntil = $null
+
+function Set-BubbleFeedbackText($overlay, $normalText, [string]$text) {
+    if (-not $overlay -or -not $normalText -or $overlay.Text -ceq $text) { return }
+    # The original text still participates in layout while the Canvas paints feedback.
+    $overlay.Text = $text
+    $normalText.Opacity = if ($text) { 0.0 } else { 1.0 }
+}
+
+function Get-WaitingBubbleFeedbackKey($status) {
+    return (@($status.source, $status.rawId, $status.state, $status.questionId, $status.task) -join "`n")
+}
+
+function Get-ClaudeQuotaRetryText($obj, [DateTime]$utcNow) {
+    if (-not $obj -or $obj.errorCode -ne "HTTP_429") { return "" }
+    $until = 0L
+    if (-not [long]::TryParse([string]$obj.retryAfterUntil, [ref]$until)) { return "" }
+    $nowMs = ([DateTimeOffset]$utcNow).ToUnixTimeMilliseconds()
+    if ($until -le $nowMs) { return "" }
+    $seconds = ($until - $nowMs) / 1000.0
+    if ($seconds -le 60) { return "$([Math]::Ceiling($seconds))秒后重试" }
+    if ($seconds -le 3600) { return "$([Math]::Ceiling($seconds / 60))分后重试" }
+    if ($seconds -le 86400) { return "$([Math]::Ceiling($seconds / 3600))小时后重试" }
+    return "$([Math]::Ceiling($seconds / 86400))天后重试"
+}
+
+function Show-ClaudeQuotaRetryFeedback($obj, [DateTime]$utcNow) {
+    if ($script:currentBubblePanel -ne "claude" -or -not $script:isBubbleOpen) { return $false }
+    $text = Get-ClaudeQuotaRetryText $obj $utcNow
+    if (-not $text) { return $false }
+    $script:claudeRetryFeedbackUntil = $utcNow.AddSeconds(3)
+    Set-BubbleFeedbackText $ClaudeRetryFeedbackText $ClaudeUpdatedText $text
+    return $true
+}
+
+function Update-BubbleActionFeedback([DateTime]$utcNow) {
+    if ($script:workFocusFeedbackUntil -and (
+        $utcNow -ge $script:workFocusFeedbackUntil -or $script:currentBubblePanel -ne "work" -or -not $script:isBubbleOpen -or
+        $script:workFocusFeedbackKey -cne (Get-WaitingBubbleFeedbackKey $script:lastWorkStatusObj)
+    )) {
+        $script:workFocusFeedbackUntil = $null
+        Set-BubbleFeedbackText $WorkFocusFeedbackText $WorkTask ""
+    }
+    if ($script:claudeRetryFeedbackUntil) {
+        $text = if ($utcNow -lt $script:claudeRetryFeedbackUntil -and $script:currentBubblePanel -eq "claude" -and $script:isBubbleOpen) {
+            Get-ClaudeQuotaRetryText $script:lastClaudeQuotaObj $utcNow
+        } else { "" }
+        if (-not $text) { $script:claudeRetryFeedbackUntil = $null }
+        Set-BubbleFeedbackText $ClaudeRetryFeedbackText $ClaudeUpdatedText $text
+    }
+}
+
+function Start-UserBubbleInspection([ValidateSet('quota', 'claude', 'deepseek')][string]$mode) {
     $script:quoteInspectActive = $false
     $script:userInspectPanel = $mode
     $script:userInspectHovering = $false
@@ -3956,6 +4349,8 @@ function Start-UserBubbleInspection([ValidateSet('quota', 'deepseek')][string]$m
     Show-Bubble 0 -Force
     if ($mode -eq 'quota') {
         Request-QuotaRefresh
+    } elseif ($mode -eq 'claude') {
+        Request-ClaudeQuotaRefresh
     } else {
         Request-BalanceRefresh
     }
@@ -3974,6 +4369,8 @@ function Update-UserBubbleInspection([DateTime]$now, [bool]$hovered) {
     # Existing request deadlines cover success, failure, cooldown and timeout.
     $pending = if ($script:userInspectPanel -eq 'quota') {
         $script:refreshingUntil -gt $now
+    } elseif ($script:userInspectPanel -eq 'claude') {
+        $script:claudeQuotaRequestTimeout -and $script:claudeQuotaRequestTimeout -gt $now
     } else {
         $script:balanceRequestTimeout -and $script:balanceRequestTimeout -gt $now
     }
@@ -4065,7 +4462,16 @@ function Show-Bubble([double]$holdSeconds = 5.2, [switch]$Force, [switch]$NoScal
     Sync-DetailHoverTimerState
 }
 
+function Clear-SoloCompletionHold {
+    if ($script:soloCompletionUntil -and -not $script:agentBusy) {
+        $script:lastWorkStatusObj = $null
+        $script:lastAgentState = $null
+    }
+    $script:soloCompletionUntil = $null
+}
+
 function Hide-Bubble {
+    Clear-SoloCompletionHold
     Stop-UserBubbleInspection
     Stop-QuoteTypewriter -RevealFull
     Sync-QuoteCaretAnimation $false
@@ -4114,29 +4520,44 @@ function Set-ActiveBubblePanel([string]$mode) {
         $script:userInspectHovering = $false
         $script:userInspectUntil = [DateTime]::MinValue
     }
+    $panelChanged = ($script:currentBubblePanel -ne $mode)
     $script:currentBubblePanel = $mode
+    if ($panelChanged -and ($script:workFocusFeedbackUntil -or $script:claudeRetryFeedbackUntil)) {
+        Update-BubbleActionFeedback ([DateTime]::UtcNow)
+    }
     if ($mode -ne "work") {
+        Clear-SoloCompletionHold
         Close-HoverDetailCard
     }
     if ($mode -eq "work") {
         $WorkStatusPanel.Visibility = [System.Windows.Visibility]::Visible
         $QuotaPanel.Visibility      = [System.Windows.Visibility]::Collapsed
-        if ($DeepSeekPanel) { $DeepSeekPanel.Visibility = [System.Windows.Visibility]::Collapsed }
+        if ($DeepSeekPanel)    { $DeepSeekPanel.Visibility    = [System.Windows.Visibility]::Collapsed }
+        if ($ClaudeQuotaPanel) { $ClaudeQuotaPanel.Visibility = [System.Windows.Visibility]::Collapsed }
+        $QuotePanel.Visibility      = [System.Windows.Visibility]::Collapsed
+    } elseif ($mode -eq "claude") {
+        $WorkStatusPanel.Visibility = [System.Windows.Visibility]::Collapsed
+        $QuotaPanel.Visibility      = [System.Windows.Visibility]::Collapsed
+        if ($DeepSeekPanel)    { $DeepSeekPanel.Visibility    = [System.Windows.Visibility]::Collapsed }
+        if ($ClaudeQuotaPanel) { $ClaudeQuotaPanel.Visibility = [System.Windows.Visibility]::Visible }
         $QuotePanel.Visibility      = [System.Windows.Visibility]::Collapsed
     } elseif ($mode -eq "deepseek") {
         $WorkStatusPanel.Visibility = [System.Windows.Visibility]::Collapsed
         $QuotaPanel.Visibility      = [System.Windows.Visibility]::Collapsed
-        if ($DeepSeekPanel) { $DeepSeekPanel.Visibility = [System.Windows.Visibility]::Visible }
+        if ($DeepSeekPanel)    { $DeepSeekPanel.Visibility    = [System.Windows.Visibility]::Visible }
+        if ($ClaudeQuotaPanel) { $ClaudeQuotaPanel.Visibility = [System.Windows.Visibility]::Collapsed }
         $QuotePanel.Visibility      = [System.Windows.Visibility]::Collapsed
     } elseif ($mode -eq "quote") {
         $WorkStatusPanel.Visibility = [System.Windows.Visibility]::Collapsed
         $QuotaPanel.Visibility      = [System.Windows.Visibility]::Collapsed
-        if ($DeepSeekPanel) { $DeepSeekPanel.Visibility = [System.Windows.Visibility]::Collapsed }
+        if ($DeepSeekPanel)    { $DeepSeekPanel.Visibility    = [System.Windows.Visibility]::Collapsed }
+        if ($ClaudeQuotaPanel) { $ClaudeQuotaPanel.Visibility = [System.Windows.Visibility]::Collapsed }
         $QuotePanel.Visibility      = [System.Windows.Visibility]::Visible
     } else {
         $WorkStatusPanel.Visibility = [System.Windows.Visibility]::Collapsed
         $QuotaPanel.Visibility      = [System.Windows.Visibility]::Visible
-        if ($DeepSeekPanel) { $DeepSeekPanel.Visibility = [System.Windows.Visibility]::Collapsed }
+        if ($DeepSeekPanel)    { $DeepSeekPanel.Visibility    = [System.Windows.Visibility]::Collapsed }
+        if ($ClaudeQuotaPanel) { $ClaudeQuotaPanel.Visibility = [System.Windows.Visibility]::Collapsed }
         $QuotePanel.Visibility      = [System.Windows.Visibility]::Collapsed
     }
 
@@ -4172,6 +4593,8 @@ function Set-ActiveBubblePanel([string]$mode) {
         }
         if ($mode -eq "deepseek") {
             Sync-DeepSeekFontScale
+        } elseif ($mode -eq "claude") {
+            if (Get-Command Sync-ClaudeQuotaFontScale -ErrorAction SilentlyContinue) { Sync-ClaudeQuotaFontScale }
         }
         Sync-QuoteBubbleChrome $t
         Sync-BubbleGeometryAndAnchor
@@ -4360,12 +4783,17 @@ public sealed class AgentPetTrayMenuRenderer : ToolStripProfessionalRenderer {
     public Color HoverFill { get; private set; }
     public Color BorderColor { get; private set; }
     public Color DisabledColor { get; private set; }
+    public Color DangerColor { get; private set; }
     private readonly Font menuFont = new Font("Microsoft YaHei UI", 10.0f, FontStyle.Regular, GraphicsUnit.Point);
+    private readonly Font hintFont = new Font("Microsoft YaHei UI", 9.0f, FontStyle.Regular, GraphicsUnit.Point);
     private readonly HashSet<ToolStrip> attached = new HashSet<ToolStrip>();
     private bool fontDisposed;
     private ToolStrip rootMenu;
 
-    public AgentPetTrayMenuRenderer() { RoundedEdges = false; }
+    public AgentPetTrayMenuRenderer() {
+        RoundedEdges = false;
+        DangerColor = Color.FromArgb(196, 62, 82);
+    }
     public void SetPalette(Color surface, Color text, Color accent, Color check, Color hover, Color border, Color disabled) {
         Surface=surface; TextColor=text; Accent=accent; CheckedFill=check; HoverFill=hover; BorderColor=border; DisabledColor=disabled;
     }
@@ -4384,25 +4812,44 @@ public sealed class AgentPetTrayMenuRenderer : ToolStripProfessionalRenderer {
     public void Apply(ToolStrip strip) {
         if(rootMenu==null) rootMenu=strip;
         strip.Renderer=this;strip.BackColor=Surface;strip.ForeColor=TextColor;strip.Font=menuFont;
-        strip.Padding=new Padding(5,5,5,5);
+        strip.Padding=new Padding(6,6,6,6);
         ToolStripDropDownMenu dropdown=strip as ToolStripDropDownMenu;
         if(dropdown!=null) { dropdown.ShowImageMargin=false;dropdown.ShowCheckMargin=false; }
         if(attached.Add(strip)) {
             strip.SizeChanged+=delegate(object sender,EventArgs e){ UpdateRegion((ToolStrip)sender); };
             strip.Disposed+=delegate(object sender,EventArgs e){
                 attached.Remove((ToolStrip)sender);
-                if(Object.ReferenceEquals(sender,rootMenu) && !fontDisposed) { menuFont.Dispose();fontDisposed=true; }
+                if(Object.ReferenceEquals(sender,rootMenu) && !fontDisposed) {
+                    menuFont.Dispose();
+                    hintFont.Dispose();
+                    fontDisposed=true;
+                }
             };
         }
+        strip.MinimumSize = Size.Empty;
+        ToolStripMenuItem widestLeaf = null;
+        int widestLeafLen = -1;
         foreach(ToolStripItem item in strip.Items) {
             item.Font=menuFont;item.ForeColor=item.Enabled?TextColor:DisabledColor;
             if(!(item is ToolStripSeparator)) {
                 // DropDownMenu sizes its viewport without horizontal item padding. Its native arrow lane also fits our check.
                 item.Padding=new Padding(0,6,0,6);
                 item.Margin=new Padding(0,1,0,1);
+                ToolStripMenuItem leaf = item as ToolStripMenuItem;
+                if(leaf != null && !leaf.HasDropDownItems && leaf.Available) {
+                    if(leaf.ShortcutKeyDisplayString != null && leaf.ShortcutKeyDisplayString.Trim().Length == 0) {
+                        leaf.ShortcutKeyDisplayString = "";
+                    }
+                    int lw = TextRenderer.MeasureText(leaf.Text ?? "", menuFont).Width;
+                    if(lw > widestLeafLen) { widestLeafLen = lw; widestLeaf = leaf; }
+                }
             }
             ToolStripMenuItem menu=item as ToolStripMenuItem;
             if(menu!=null && menu.HasDropDownItems) Apply(menu.DropDown);
+        }
+        // Give the root menu a comfortable horizontal breathing room using WinForms' native shortcut lane (suppressed in OnRenderItemText).
+        if(Object.ReferenceEquals(strip, rootMenu) && widestLeaf != null && widestLeafLen < 170) {
+            widestLeaf.ShortcutKeyDisplayString = new String(' ', Math.Max(4, (195 - widestLeafLen) / 4));
         }
         UpdateRegion(strip);strip.Invalidate();
     }
@@ -4424,15 +4871,15 @@ public sealed class AgentPetTrayMenuRenderer : ToolStripProfessionalRenderer {
         GraphicsState state=e.Graphics.Save();
         try { e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
             RectangleF bounds=new RectangleF(1,0,e.Item.Width-2,e.Item.Height-1);
-            if(active || isChecked) {
+            if(active) {
                 using(GraphicsPath path=Rounded(bounds,6))
                 using(SolidBrush brush=new SolidBrush(isChecked?CheckedFill:HoverFill)) e.Graphics.FillPath(brush,path);
             }
             if(isChecked && (menu==null || !menu.HasDropDownItems)) {
-                float x=e.Item.Width-20, y=e.Item.Height/2f;
+                float cx=e.Item.Width-13.0f, cy=e.Item.Height/2.0f;
                 using(Pen pen=new Pen(e.Item.Enabled?Accent:DisabledColor,1.8f)) {
                     pen.StartCap=LineCap.Round;pen.EndCap=LineCap.Round;pen.LineJoin=LineJoin.Round;
-                    e.Graphics.DrawLines(pen,new PointF[]{new PointF(x,y),new PointF(x+3,y+3),new PointF(x+9,y-4)});
+                    e.Graphics.DrawLines(pen,new PointF[]{new PointF(cx-4.2f,cy+0.2f),new PointF(cx-1.2f,cy+3.1f),new PointF(cx+4.3f,cy-3.2f)});
                 }
             }
         } finally { e.Graphics.Restore(state); }
@@ -4440,12 +4887,30 @@ public sealed class AgentPetTrayMenuRenderer : ToolStripProfessionalRenderer {
     protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e) { }
     protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e) {
         ToolStripMenuItem item=e.Item as ToolStripMenuItem;
-        e.TextColor=!e.Item.Enabled?DisabledColor:((e.Item.Selected || (item!=null && item.Checked))?Accent:TextColor);
-        Rectangle r=e.TextRectangle;r.Width=Math.Min(r.Width,Math.Max(1,e.Item.Width-r.X-26));e.TextRectangle=r;
+        if(item != null && !String.IsNullOrEmpty(item.ShortcutKeyDisplayString) && e.Text == item.ShortcutKeyDisplayString && item.ShortcutKeyDisplayString.Trim().Length == 0) {
+            return;
+        }
+        bool isDanger = (item != null && String.Equals(Convert.ToString(item.Tag), "DangerItem", StringComparison.Ordinal));
+        e.TextColor = !e.Item.Enabled ? DisabledColor : (isDanger ? DangerColor : (e.Item.Selected ? Accent : TextColor));
+        string hint = item != null ? item.AccessibleDescription : null;
+        int rightReserve = 26;
+        if(!String.IsNullOrEmpty(hint)) {
+            Size hintSz = TextRenderer.MeasureText(e.Graphics, hint, hintFont, Size.Empty, TextFormatFlags.NoPadding);
+            int rightEdge = e.Item.Width - ((item != null && item.Checked && !item.HasDropDownItems) ? 26 : 24);
+            int hx = Math.Max(e.TextRectangle.X + 8, rightEdge - hintSz.Width);
+            int hy = Math.Max(0, (e.Item.Height - hintSz.Height) / 2);
+            Color hintColor = !e.Item.Enabled ? DisabledColor : (e.Item.Selected ? Accent : DisabledColor);
+            TextRenderer.DrawText(e.Graphics, hint, hintFont, new Rectangle(hx, hy, hintSz.Width + 2, hintSz.Height + 2), hintColor, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+            rightReserve = Math.Max(rightReserve, e.Item.Width - hx + 10);
+        }
+        Rectangle r=e.TextRectangle;
+        r.Y = Math.Max(0, (e.Item.Height - r.Height) / 2);
+        r.Width=Math.Min(r.Width,Math.Max(1,e.Item.Width-r.X-rightReserve));
+        e.TextRectangle=r;
         base.OnRenderItemText(e);
     }
     protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e) {
-        e.ArrowColor=!e.Item.Enabled?DisabledColor:(e.Item.Selected?Accent:TextColor);base.OnRenderArrow(e);
+        e.ArrowColor=!e.Item.Enabled?DisabledColor:(e.Item.Selected?Accent:DisabledColor);base.OnRenderArrow(e);
     }
     protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e) {
         int y=e.Item.Height/2;
@@ -4490,59 +4955,94 @@ function Initialize-TrayIcon {
         $script:NotifyIcon.Text = Get-TrayTooltipText
 
         $menu = New-Object System.Windows.Forms.ContextMenuStrip
-        $show = New-Object System.Windows.Forms.ToolStripMenuItem("显示 / 唤起桌宠")
-        $hide = New-Object System.Windows.Forms.ToolStripMenuItem("隐藏桌宠")
-        [void]$menu.Items.Add($show)
-        [void]$menu.Items.Add($hide)
-        [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+
+        # 1. Pet visibility (single smart toggle) & Bubble Board
+        $toggleVis = New-Object System.Windows.Forms.ToolStripMenuItem("隐藏桌宠")
+        $toggleVis.AccessibleDescription = "显示中"
+        [void]$menu.Items.Add($toggleVis)
 
         $bubble = New-Object System.Windows.Forms.ToolStripMenuItem("气泡看板")
         $work = New-Object System.Windows.Forms.ToolStripMenuItem("Agent 工作状态")
         $quota = New-Object System.Windows.Forms.ToolStripMenuItem("Codex 额度")
+        $claudeQuota = New-Object System.Windows.Forms.ToolStripMenuItem("Claude 额度")
         $deepseek = New-Object System.Windows.Forms.ToolStripMenuItem("DeepSeek 余额")
         $quote = New-Object System.Windows.Forms.ToolStripMenuItem("随机台词")
         $bubbleHide = New-Object System.Windows.Forms.ToolStripMenuItem("隐藏气泡")
-        [void]$bubble.DropDownItems.Add($work); [void]$bubble.DropDownItems.Add($quota); [void]$bubble.DropDownItems.Add($deepseek); [void]$bubble.DropDownItems.Add($quote)
-        [void]$bubble.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator)); [void]$bubble.DropDownItems.Add($bubbleHide)
-        [void]$menu.Items.Add($bubble)
 
-        $bubbleDefault = New-Object System.Windows.Forms.ToolStripMenuItem("气泡默认偏好")
+        $bubbleDefault = New-Object System.Windows.Forms.ToolStripMenuItem("默认面板")
         $defQuota = New-Object System.Windows.Forms.ToolStripMenuItem("Codex 额度")
+        $defClaude = New-Object System.Windows.Forms.ToolStripMenuItem("Claude 额度")
         $defDeepseek = New-Object System.Windows.Forms.ToolStripMenuItem("DeepSeek 余额")
         $defQuote = New-Object System.Windows.Forms.ToolStripMenuItem("随机台词")
-        [void]$bubbleDefault.DropDownItems.Add($defQuota); [void]$bubbleDefault.DropDownItems.Add($defDeepseek); [void]$bubbleDefault.DropDownItems.Add($defQuote)
-        [void]$menu.Items.Add($bubbleDefault)
+        [void]$bubbleDefault.DropDownItems.Add($defQuota); [void]$bubbleDefault.DropDownItems.Add($defClaude); [void]$bubbleDefault.DropDownItems.Add($defDeepseek); [void]$bubbleDefault.DropDownItems.Add($defQuote)
 
-        $stampStyleMenu = New-Object System.Windows.Forms.ToolStripMenuItem("气泡印章风格")
+        $stampStyleMenu = New-Object System.Windows.Forms.ToolStripMenuItem("印章风格")
         $stampEmbossedItem = New-Object System.Windows.Forms.ToolStripMenuItem("精致压纹")
         $stampEmbossedItem.Tag = "embossed"
         $stampLineartItem = New-Object System.Windows.Forms.ToolStripMenuItem("简笔画压纹")
         $stampLineartItem.Tag = "lineart"
         [void]$stampStyleMenu.DropDownItems.Add($stampEmbossedItem)
         [void]$stampStyleMenu.DropDownItems.Add($stampLineartItem)
-        [void]$menu.Items.Add($stampStyleMenu)
 
+        $openAgentItem = New-Object System.Windows.Forms.ToolStripMenuItem("点击气泡打开对应 Agent")
+        $openAgentItem.ToolTipText = "等待回答、等待确认或任务完成时，点击工作气泡切到对应窗口"
+        $openAgentItem.CheckOnClick = $true
+        $openAgentItem.Checked = ($Config.ClickBubbleOpensAgent -ne $false)
+        $openAgentItem.Add_Click({
+            param($sender, $e)
+            $Config.ClickBubbleOpensAgent = [bool]$sender.Checked
+            Save-Config
+        })
+
+        [void]$bubble.DropDownItems.Add($work); [void]$bubble.DropDownItems.Add($quota); [void]$bubble.DropDownItems.Add($claudeQuota); [void]$bubble.DropDownItems.Add($deepseek); [void]$bubble.DropDownItems.Add($quote)
+        [void]$bubble.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator)); [void]$bubble.DropDownItems.Add($bubbleHide)
+        [void]$bubble.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+        [void]$bubble.DropDownItems.Add($bubbleDefault)
+        [void]$bubble.DropDownItems.Add($stampStyleMenu)
+        [void]$bubble.DropDownItems.Add($openAgentItem)
+        [void]$menu.Items.Add($bubble)
+        [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+
+        # 2. Broadcast & Alerts
         $broadcast = New-Object System.Windows.Forms.ToolStripMenuItem("状态播报")
+        $broadcast.AccessibleDescription = "播报中"
         $pause10 = New-Object System.Windows.Forms.ToolStripMenuItem("暂停 10 分钟")
         $pause30 = New-Object System.Windows.Forms.ToolStripMenuItem("暂停 30 分钟")
         $resume = New-Object System.Windows.Forms.ToolStripMenuItem("立即恢复播报")
         [void]$broadcast.DropDownItems.Add($pause10); [void]$broadcast.DropDownItems.Add($pause30); [void]$broadcast.DropDownItems.Add($resume)
         [void]$menu.Items.Add($broadcast)
 
-        $trayTaskCompleteMenu = New-Object System.Windows.Forms.ToolStripMenuItem("任务完成提醒")
+        $trayTaskCompleteMenu = New-Object System.Windows.Forms.ToolStripMenuItem("提醒设置")
+        $trayTaskCompleteMenu.AccessibleDescription = "已开启"
         $trayTaskSoundItem = New-Object System.Windows.Forms.ToolStripMenuItem("任务完成声音提醒")
         $trayTaskSoundItem.CheckOnClick = $true
         $trayTaskSoundItem.Checked = ($Config.TaskCompleteSoundEnabled -ne $false)
-        $trayAgCompleteItem = New-Object System.Windows.Forms.ToolStripMenuItem("Antigravity 完成提示音")
+
+        $trayTaskSourcesMenu = New-Object System.Windows.Forms.ToolStripMenuItem("提醒来源")
+        $trayAgCompleteItem = New-Object System.Windows.Forms.ToolStripMenuItem("Antigravity")
         $trayAgCompleteItem.CheckOnClick = $true
         $trayAgCompleteItem.Checked = [bool]$Config.AntigravityTranscriptCompleteEnabled
-        $trayMuteHiddenItem = New-Object System.Windows.Forms.ToolStripMenuItem("隐藏气泡/桌宠时关闭铃声")
+        $trayCodexCompleteItem = New-Object System.Windows.Forms.ToolStripMenuItem("Codex")
+        $trayCodexCompleteItem.CheckOnClick = $true
+        $trayCodexCompleteItem.Checked = ($Config.CodexTaskCompleteEnabled -ne $false)
+        $trayDshCompleteItem = New-Object System.Windows.Forms.ToolStripMenuItem("DSH")
+        $trayDshCompleteItem.CheckOnClick = $true
+        $trayDshCompleteItem.Checked = ($Config.DshTaskCompleteEnabled -ne $false)
+        $trayClaudeCompleteItem = New-Object System.Windows.Forms.ToolStripMenuItem("Claude Code")
+        $trayClaudeCompleteItem.CheckOnClick = $true
+        $trayClaudeCompleteItem.Checked = ($Config.ClaudeTaskCompleteEnabled -ne $false)
+        [void]$trayTaskSourcesMenu.DropDownItems.Add($trayAgCompleteItem)
+        [void]$trayTaskSourcesMenu.DropDownItems.Add($trayCodexCompleteItem)
+        [void]$trayTaskSourcesMenu.DropDownItems.Add($trayDshCompleteItem)
+        [void]$trayTaskSourcesMenu.DropDownItems.Add($trayClaudeCompleteItem)
+
+        $trayMuteHiddenItem = New-Object System.Windows.Forms.ToolStripMenuItem("隐藏气泡/桌宠时静音")
         $trayMuteHiddenItem.CheckOnClick = $true
         $trayMuteHiddenItem.Checked = ($Config.MuteTaskSoundWhenHidden -ne $false)
         $trayQuietEnableItem = New-Object System.Windows.Forms.ToolStripMenuItem("启用免打扰时段静音")
         $trayQuietEnableItem.CheckOnClick = $true
         $trayQuietEnableItem.Checked = [bool]$Config.QuietHoursEnabled
-        $trayQuietPresetsMenu = New-Object System.Windows.Forms.ToolStripMenuItem("免打扰时段设置")
+        $trayQuietPresetsMenu = New-Object System.Windows.Forms.ToolStripMenuItem("免打扰时段")
         $quietPresetDefs = @(
             @{ Label = "夜间 (23:00–08:00)"; Tag = "23:00-08:00" },
             @{ Label = "晚睡 (00:00–09:00)"; Tag = "00:00-09:00" },
@@ -4559,16 +5059,23 @@ function Initialize-TrayIcon {
             [void]$trayQuietPresetsMenu.DropDownItems.Add($qpItem)
         }
         $trayPreviewSoundItem = New-Object System.Windows.Forms.ToolStripMenuItem("试听完成提示音")
+        $trayLowBalItem = New-Object System.Windows.Forms.ToolStripMenuItem("DeepSeek 余额过低提醒")
+        $trayLowBalItem.CheckOnClick = $true
+        $trayLowBalItem.Checked = ($Config.LowBalanceAlertEnabled -ne $false)
+
         [void]$trayTaskCompleteMenu.DropDownItems.Add($trayTaskSoundItem)
         [void]$trayTaskCompleteMenu.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-        [void]$trayTaskCompleteMenu.DropDownItems.Add($trayAgCompleteItem)
+        [void]$trayTaskCompleteMenu.DropDownItems.Add($trayTaskSourcesMenu)
         [void]$trayTaskCompleteMenu.DropDownItems.Add($trayMuteHiddenItem)
         [void]$trayTaskCompleteMenu.DropDownItems.Add($trayQuietEnableItem)
         [void]$trayTaskCompleteMenu.DropDownItems.Add($trayQuietPresetsMenu)
-        [void]$trayTaskCompleteMenu.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator))
         [void]$trayTaskCompleteMenu.DropDownItems.Add($trayPreviewSoundItem)
+        [void]$trayTaskCompleteMenu.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+        [void]$trayTaskCompleteMenu.DropDownItems.Add($trayLowBalItem)
         [void]$menu.Items.Add($trayTaskCompleteMenu)
+        [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 
+        # 3. Everyday toggles, Quotas & Character
         $trayHoverDetailItem = New-Object System.Windows.Forms.ToolStripMenuItem("悬停详情")
         $trayHoverDetailItem.CheckOnClick = $true
         $trayHoverDetailItem.Checked = [bool]$Config.HoverDetailsEnabled
@@ -4582,24 +5089,21 @@ function Initialize-TrayIcon {
         })
         [void]$menu.Items.Add($trayViewTaskDetail)
 
-        $trayLowBalItem = New-Object System.Windows.Forms.ToolStripMenuItem("DeepSeek 余额过低提醒")
-        $trayLowBalItem.CheckOnClick = $true
-        $trayLowBalItem.Checked = ($Config.LowBalanceAlertEnabled -ne $false)
-        [void]$menu.Items.Add($trayLowBalItem)
-
-        $trayDshMenu = New-Object System.Windows.Forms.ToolStripMenuItem("DeepSeek 凭据管理")
-        $trayDshEnableItem = New-Object System.Windows.Forms.ToolStripMenuItem("启用 DeepSeek 余额服务")
+        $trayQuotaDisplayMenu = New-Object System.Windows.Forms.ToolStripMenuItem("额度显示")
+        $trayCodexEnableItem = New-Object System.Windows.Forms.ToolStripMenuItem("Codex 额度")
+        $trayCodexEnableItem.CheckOnClick = $true
+        $trayCodexEnableItem.Checked = ($Config.CodexQuotaEnabled -ne $false)
+        $trayClaudeEnableItem = New-Object System.Windows.Forms.ToolStripMenuItem("Claude 额度")
+        $trayClaudeEnableItem.CheckOnClick = $true
+        $trayClaudeEnableItem.Checked = ($Config.ClaudeQuotaEnabled -ne $false)
+        $trayDshEnableItem = New-Object System.Windows.Forms.ToolStripMenuItem("DeepSeek 余额")
         $trayDshEnableItem.CheckOnClick = $true
         $trayDshEnableItem.Checked = ($Config.DeepSeekBalanceEnabled -ne $false)
-        $trayDshStatusItem = New-Object System.Windows.Forms.ToolStripMenuItem("DSH 状态: 检测中...")
-        $trayDshStatusItem.Enabled = $false
-        $trayDshRefreshItem = New-Object System.Windows.Forms.ToolStripMenuItem("立即刷新 DeepSeek 余额")
 
-        [void]$trayDshMenu.DropDownItems.Add($trayDshEnableItem)
-        [void]$trayDshMenu.DropDownItems.Add($trayDshStatusItem)
-        [void]$trayDshMenu.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-        [void]$trayDshMenu.DropDownItems.Add($trayDshRefreshItem)
-        [void]$menu.Items.Add($trayDshMenu)
+        [void]$trayQuotaDisplayMenu.DropDownItems.Add($trayCodexEnableItem)
+        [void]$trayQuotaDisplayMenu.DropDownItems.Add($trayClaudeEnableItem)
+        [void]$trayQuotaDisplayMenu.DropDownItems.Add($trayDshEnableItem)
+        [void]$menu.Items.Add($trayQuotaDisplayMenu)
 
         $roles = New-Object System.Windows.Forms.ToolStripMenuItem("切换角色")
         foreach ($role in $script:CharacterRoster) {
@@ -4619,23 +5123,35 @@ function Initialize-TrayIcon {
         [void]$menu.Items.Add($roles)
         [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
 
+        # 4. Position, Full Menu & Low-frequency System Settings
         $reset = New-Object System.Windows.Forms.ToolStripMenuItem("重置位置到右下角")
         $full = New-Object System.Windows.Forms.ToolStripMenuItem("打开完整菜单")
+        $systemMenu = New-Object System.Windows.Forms.ToolStripMenuItem("系统设置")
+        $autoStartItem = New-Object System.Windows.Forms.ToolStripMenuItem("开机自启")
+        $autoStartItem.CheckOnClick = $true
+        $autoStartItem.Checked = (Get-AutoStartEnabled)
         $startHiddenItem = New-Object System.Windows.Forms.ToolStripMenuItem("启动时隐藏桌宠")
         $startHiddenItem.CheckOnClick = $true
         $startHiddenItem.Checked = [bool]$Config.StartHidden
-        [void]$menu.Items.Add($reset); [void]$menu.Items.Add($full); [void]$menu.Items.Add($startHiddenItem)
+        $checkUpdateItem = New-Object System.Windows.Forms.ToolStripMenuItem("检查更新...")
+        [void]$systemMenu.DropDownItems.Add($autoStartItem)
+        [void]$systemMenu.DropDownItems.Add($startHiddenItem)
+        [void]$systemMenu.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+        [void]$systemMenu.DropDownItems.Add($checkUpdateItem)
+        [void]$menu.Items.Add($reset); [void]$menu.Items.Add($full); [void]$menu.Items.Add($systemMenu)
         [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
         $exit = New-Object System.Windows.Forms.ToolStripMenuItem("退出 AgentPet")
+        $exit.Tag = "DangerItem"
         [void]$menu.Items.Add($exit)
 
-        $show.Add_Click({ Set-AgentPetWindowVisible $true })
-        $hide.Add_Click({ Set-AgentPetWindowVisible $false })
+        $toggleVis.Add_Click({ Set-AgentPetWindowVisible ([bool]$script:trayWindowHidden) })
         $work.Add_Click({ $script:manualBubbleHidden = $false; Set-AgentPetWindowVisible $true; Set-ActiveBubblePanel "work"; Show-Bubble 0 -Force })
         $quota.Add_Click({ Set-AgentPetWindowVisible $true; Start-UserBubbleInspection "quota" })
+        $claudeQuota.Add_Click({ Set-AgentPetWindowVisible $true; Start-UserBubbleInspection "claude" })
         $deepseek.Add_Click({ Set-AgentPetWindowVisible $true; Start-UserBubbleInspection "deepseek" })
         $quote.Add_Click({ Set-AgentPetWindowVisible $true; Show-TemporaryQuoteBubble $Config.Character 5.5 })
         $defQuota.Add_Click({ $Config.BubbleMode = "quota"; Save-Config; if (-not $script:agentBusy) { if (-not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) { Set-ActiveBubblePanel "quota" } } })
+        $defClaude.Add_Click({ $Config.BubbleMode = "claude"; Save-Config; if (-not $script:agentBusy) { if (-not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) { Set-ActiveBubblePanel "claude"; Request-ClaudeQuotaRefresh } } })
         $defDeepseek.Add_Click({ $Config.BubbleMode = "deepseek"; Save-Config; if (-not $script:agentBusy) { if (-not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) { Set-ActiveBubblePanel "deepseek"; Request-BalanceRefresh } } })
         $defQuote.Add_Click({ $Config.BubbleMode = "quote"; Save-Config; if (-not $script:agentBusy) { if (-not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) { Set-ActiveBubblePanel "quote" } } })
         $stampEmbossedItem.Add_Click({ param($sender, $e); Set-QuotaStampStyle ([string]$sender.Tag) -Preview })
@@ -4653,6 +5169,24 @@ function Initialize-TrayIcon {
         $trayAgCompleteItem.Add_Click({
             param($sender, $e)
             $Config.AntigravityTranscriptCompleteEnabled = [bool]$sender.Checked
+            Save-Config
+            Sync-WpfTaskCompleteMenu
+        })
+        $trayCodexCompleteItem.Add_Click({
+            param($sender, $e)
+            $Config.CodexTaskCompleteEnabled = [bool]$sender.Checked
+            Save-Config
+            Sync-WpfTaskCompleteMenu
+        })
+        $trayDshCompleteItem.Add_Click({
+            param($sender, $e)
+            $Config.DshTaskCompleteEnabled = [bool]$sender.Checked
+            Save-Config
+            Sync-WpfTaskCompleteMenu
+        })
+        $trayClaudeCompleteItem.Add_Click({
+            param($sender, $e)
+            $Config.ClaudeTaskCompleteEnabled = [bool]$sender.Checked
             Save-Config
             Sync-WpfTaskCompleteMenu
         })
@@ -4695,42 +5229,84 @@ function Initialize-TrayIcon {
                 }
             }
         })
+        $trayCodexEnableItem.Add_Click({
+            param($sender, $e)
+            $Config.CodexQuotaEnabled = [bool]$sender.Checked
+            Ensure-ValidDefaultBubbleMode
+            Save-Config
+            Sync-QuotaDisplayMenus
+            if ($Config.CodexQuotaEnabled) { Request-QuotaRefresh }
+        })
+        $trayClaudeEnableItem.Add_Click({
+            param($sender, $e)
+            $Config.ClaudeQuotaEnabled = [bool]$sender.Checked
+            Ensure-ValidDefaultBubbleMode
+            Save-Config
+            Sync-QuotaDisplayMenus
+            Request-ClaudeQuotaRefresh
+        })
         $trayDshEnableItem.Add_Click({
             param($sender, $e)
             $Config.DeepSeekBalanceEnabled = [bool]$sender.Checked
+            Ensure-ValidDefaultBubbleMode
             Save-Config
+            Sync-QuotaDisplayMenus
             Request-BalanceRefresh
-        })
-        $trayDshRefreshItem.Add_Click({
-            Set-AgentPetWindowVisible $true
-            Start-UserBubbleInspection "deepseek"
         })
         $startHiddenItem.Add_Click({
             param($sender, $e)
             $Config.StartHidden = [bool]$sender.Checked
             Save-Config
         })
+        $autoStartItem.Add_Click({
+            param($sender, $e)
+            [void](Set-AutoStartEnabled ([bool]$sender.Checked))
+            $sender.Checked = (Get-AutoStartEnabled)
+        })
+        $checkUpdateItem.Add_Click({
+            [void]$Window.Dispatcher.BeginInvoke([System.Windows.Threading.DispatcherPriority]::ContextIdle,
+                [Action]{ Invoke-CheckForUpdates })
+        })
         $exit.Add_Click({ Request-AgentPetExit })
         $script:NotifyIcon.Add_DoubleClick({ Set-AgentPetWindowVisible $true })
         $menu.Tag = @{
+            ToggleVisible    = $toggleVis
+            BubbleMenu       = $bubble
+            BubbleDefault    = $bubbleDefault
+            OpenAgent        = $openAgentItem
+            QuotaItem        = $quota
+            ClaudeItem       = $claudeQuota
+            DeepSeekItem     = $deepseek
             DefQuota         = $defQuota
+            DefClaude        = $defClaude
             DefDeepseek      = $defDeepseek
             DefQuote         = $defQuote
             StampStyleMenu   = $stampStyleMenu
             StampEmbossed    = $stampEmbossedItem
             StampLineart     = $stampLineartItem
-            Show             = $show
-            Hide             = $hide
             BubbleHide       = $bubbleHide
             HoverDetail      = $trayHoverDetailItem
             ViewTaskDetail   = $trayViewTaskDetail
             LowBal           = $trayLowBalItem
+            QuotaDisplayMenu = $trayQuotaDisplayMenu
+            CodexEnable      = $trayCodexEnableItem
+            ClaudeEnable     = $trayClaudeEnableItem
             DshEnable        = $trayDshEnableItem
+            SystemMenu       = $systemMenu
+            ResetPos         = $reset
+            FullMenu         = $full
             StartHidden      = $startHiddenItem
+            AutoStart        = $autoStartItem
+            CheckUpdate      = $checkUpdateItem
+            ExitItem         = $exit
             Broadcast        = $broadcast
             TaskCompleteMenu = $trayTaskCompleteMenu
             TaskSound        = $trayTaskSoundItem
+            TaskSourcesMenu  = $trayTaskSourcesMenu
             AgComplete       = $trayAgCompleteItem
+            CodexComplete    = $trayCodexCompleteItem
+            DshComplete      = $trayDshCompleteItem
+            ClaudeComplete   = $trayClaudeCompleteItem
             MuteHidden       = $trayMuteHiddenItem
             QuietEnable      = $trayQuietEnableItem
             QuietPresets     = $trayQuietPresetsMenu
@@ -4739,29 +5315,66 @@ function Initialize-TrayIcon {
         $menu.Add_Opening({
             param($sender, $e)
             $m = $sender.Tag
-            Update-TrayMenuTheme
             Update-TrayTooltip -Force
             $m.DefQuota.Checked    = ($Config.BubbleMode -eq "quota")
+            $m.DefClaude.Checked   = ($Config.BubbleMode -eq "claude")
             $m.DefDeepseek.Checked = ($Config.BubbleMode -eq "deepseek")
             $m.DefQuote.Checked    = ($Config.BubbleMode -eq "quote")
+            if ($m.BubbleDefault) {
+                $m.BubbleDefault.AccessibleDescription = switch ([string]$Config.BubbleMode) {
+                    "claude"   { "Claude" }
+                    "deepseek" { "DeepSeek" }
+                    "quote"    { "台词" }
+                    default    { "Codex" }
+                }
+            }
             Sync-QuotaStampStyleMenuChecks
-            $m.Show.Text = if ($script:trayWindowHidden) { "显示 / 唤起桌宠" } else { "显示 / 唤起桌宠（当前显示）" }
-            $m.Hide.Text = if ($script:trayWindowHidden) { "隐藏桌宠（当前隐藏）" } else { "隐藏桌宠" }
+            if ($m.StampStyleMenu) {
+                $m.StampStyleMenu.AccessibleDescription = if ([string]$Config.QuotaStampStyle -eq "lineart") { "简笔画" } else { "精致" }
+            }
+            if ($m.OpenAgent) { $m.OpenAgent.Checked = ($Config.ClickBubbleOpensAgent -ne $false) }
+            if ($m.ToggleVisible) {
+                if ($script:trayWindowHidden) {
+                    $m.ToggleVisible.Text = "显示桌宠"
+                    $m.ToggleVisible.AccessibleDescription = "已隐藏"
+                } else {
+                    $m.ToggleVisible.Text = "隐藏桌宠"
+                    $m.ToggleVisible.AccessibleDescription = "显示中"
+                }
+            }
             $m.BubbleHide.Checked  = [bool]$script:manualBubbleHidden
-            $m.TaskSound.Checked   = ($Config.TaskCompleteSoundEnabled -ne $false)
-            $m.AgComplete.Checked  = [bool]$Config.AntigravityTranscriptCompleteEnabled
+            $taskSoundOn = ($Config.TaskCompleteSoundEnabled -ne $false)
+            $m.TaskSound.Checked   = $taskSoundOn
+            $agOn = [bool]$Config.AntigravityTranscriptCompleteEnabled
+            $cxOn = ($Config.CodexTaskCompleteEnabled -ne $false)
+            $dsOn = ($Config.DshTaskCompleteEnabled -ne $false)
+            $clOn = ($Config.ClaudeTaskCompleteEnabled -ne $false)
+            $m.AgComplete.Checked  = $agOn
+            if ($m.CodexComplete)  { $m.CodexComplete.Checked  = $cxOn }
+            if ($m.DshComplete)    { $m.DshComplete.Checked    = $dsOn }
+            if ($m.ClaudeComplete) { $m.ClaudeComplete.Checked = $clOn }
+            $srcCount = ([int]$agOn) + ([int]$cxOn) + ([int]$dsOn) + ([int]$clOn)
             $m.MuteHidden.Checked  = ($Config.MuteTaskSoundWhenHidden -ne $false)
             $m.QuietEnable.Checked = [bool]$Config.QuietHoursEnabled
+            if ($m.TaskSourcesMenu) {
+                $m.TaskSourcesMenu.Enabled = $taskSoundOn
+                $m.TaskSourcesMenu.AccessibleDescription = "$srcCount/4"
+            }
+            $m.MuteHidden.Enabled   = $taskSoundOn
+            $m.QuietEnable.Enabled  = $taskSoundOn
+            $m.QuietPresets.Enabled = $taskSoundOn
             $qStart = if ($Config.QuietHoursStart) { [string]$Config.QuietHoursStart } else { "23:00" }
             $qEnd = if ($Config.QuietHoursEnd) { [string]$Config.QuietHoursEnd } else { "08:00" }
             $inQuiet = ([bool]$Config.QuietHoursEnabled -and (Test-InQuietHours ([datetime]::Now) $qStart $qEnd))
-            $m.QuietPresets.Text = "免打扰时段设置 ($qStart–$qEnd)"
-            $m.TaskCompleteMenu.Text = if ($Config.TaskCompleteSoundEnabled -eq $false) {
-                "任务完成提醒（已关闭）"
+            $m.QuietPresets.Text = "免打扰时段"
+            $m.QuietPresets.AccessibleDescription = "$qStart–$qEnd"
+            $m.TaskCompleteMenu.Text = "提醒设置"
+            $m.TaskCompleteMenu.AccessibleDescription = if (-not $taskSoundOn) {
+                "已关闭"
             } elseif ($inQuiet) {
-                "任务完成提醒（免打扰生效中）"
+                "免打扰"
             } else {
-                "任务完成提醒（已开启）"
+                "已开启"
             }
             $curPresetKey = "$qStart-$qEnd"
             foreach ($qpItem in $m.QuietPresets.DropDownItems) {
@@ -4770,15 +5383,37 @@ function Initialize-TrayIcon {
             $m.HoverDetail.Checked = [bool]$Config.HoverDetailsEnabled
             $m.ViewTaskDetail.Available = (Test-TaskDetailAvailable)
             $m.LowBal.Checked      = ($Config.LowBalanceAlertEnabled -ne $false)
-            $m.DshEnable.Checked   = ($Config.DeepSeekBalanceEnabled -ne $false)
+            $qCodex = ($Config.CodexQuotaEnabled -ne $false)
+            $qClaude = ($Config.ClaudeQuotaEnabled -ne $false)
+            $qDsh = ($Config.DeepSeekBalanceEnabled -ne $false)
+            if ($m.CodexEnable)  { $m.CodexEnable.Checked  = $qCodex }
+            if ($m.ClaudeEnable) { $m.ClaudeEnable.Checked = $qClaude }
+            $m.DshEnable.Checked   = $qDsh
+            if ($m.QuotaDisplayMenu) {
+                $qCount = ([int]$qCodex) + ([int]$qClaude) + ([int]$qDsh)
+                $m.QuotaDisplayMenu.AccessibleDescription = "$qCount/3"
+            }
+            Sync-QuotaDisplayMenus
             $m.StartHidden.Checked = [bool]$Config.StartHidden
+            if ($m.AutoStart)    { $m.AutoStart.Checked = (Get-AutoStartEnabled) }
             $pauseUntil = if ($null -ne $Config.PauseMonitorUntil) { [long]$Config.PauseMonitorUntil } else { 0 }
             $remain = if ($pauseUntil -gt [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) { [int][Math]::Ceiling(($pauseUntil - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) / 60000.0) } else { 0 }
-            $m.Broadcast.Text = if ($remain -gt 0) { "状态播报（暂停中，剩余 $remain 分钟）" } else { "状态播报（播报中）" }
-            foreach ($roleItem in $m.Roles.DropDownItems) { if ($roleItem.Tag) { $roleItem.Checked = ([string]$roleItem.Tag -eq [string]$Config.Character) } }
+            $m.Broadcast.Text = "状态播报"
+            $m.Broadcast.AccessibleDescription = if ($remain -gt 0) { "暂停 ${remain}分" } else { "播报中" }
+            $curRoleLabel = ""
+            foreach ($roleItem in $m.Roles.DropDownItems) {
+                if ($roleItem.Tag) {
+                    $isCur = ([string]$roleItem.Tag -eq [string]$Config.Character)
+                    $roleItem.Checked = $isCur
+                    if ($isCur) { $curRoleLabel = ([string]$roleItem.Text -split '[\s(（]')[0] }
+                }
+            }
+            $m.Roles.AccessibleDescription = $curRoleLabel
+            Update-TrayMenuTheme
         })
         $script:TrayMenu = $menu
         Sync-QuotaStampStyleMenuChecks
+        Sync-QuotaDisplayMenus
         Update-TrayMenuTheme
         $script:NotifyIcon.ContextMenuStrip = $menu
         Write-PetLog "Tray icon initialized successfully."
@@ -4865,7 +5500,11 @@ function Update-QuotaColors {
         $columns = $row.bar.Parent.ColumnDefinitions
         $columns[0].Width = [System.Windows.GridLength]::new($remaining, [System.Windows.GridUnitType]::Star)
         $columns[1].Width = [System.Windows.GridLength]::new((100 - $remaining), [System.Windows.GridUnitType]::Star)
-        if ($known -and $remaining -le 10) {
+        if ($known -and $remaining -le 0) {
+            $level = "耗尽"
+            $barBrush = $criticalBrush
+            $textBrush = $criticalBrush
+        } elseif ($known -and $remaining -le 10) {
             $level = "紧张"
             $barBrush = $criticalBrush
             $textBrush = $criticalBrush
@@ -5641,6 +6280,1178 @@ function Read-InitialBalanceSnapshot {
 }
 
 # ============================================================================
+# 9.5. Claude Subscription Quota Rendering & Refresh (Evo 1 + Scheme B Weekly)
+# ============================================================================
+$script:lastClaudeQuotaObj = $null
+$script:lastClaudeQuotaMtime = [DateTime]::MinValue
+# A previous monitor's quota file has no verified account in this process.
+if ([string]::IsNullOrWhiteSpace($env:AGENTPET_CLAUDE_QUOTA_FILE)) {
+    try { $script:lastClaudeQuotaMtime = [IO.File]::GetLastWriteTimeUtc($RuntimeClaudeQuotaPath) } catch {}
+}
+$script:lastClaudeQuotaRefreshAt = [DateTime]::MinValue
+$script:claudeQuotaRequestTimeout = $null
+
+function Get-ClaudeSecondaryBarHex([string]$charKey) {
+    switch ($charKey) {
+        "claude"   { return "#FFF39B52" }
+        "dragon"   { return "#FF9C94D6" }
+        "gemini"   { return "#FFA496FA" }
+        "deepseek" { return "#FF6CA8EB" }
+        "zcode"    { return "#FF7C94D8" }
+        default    { return "#FFF39B52" }
+    }
+}
+
+function Build-ClaudeQuotaArcGeometry([double]$cx, [double]$cy, [double]$r, [double]$pct) {
+    if ($pct -le 0.5) { return $null }
+    $clamped = [Math]::Max(1.0, [Math]::Min(99.85, $pct))
+    $sweepDeg = $clamped * 3.6
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $sRad = (-90.0) * [Math]::PI / 180.0
+    $eRad = ($sweepDeg - 90.0) * [Math]::PI / 180.0
+    $sx = $cx + $r * [Math]::Cos($sRad)
+    $sy = $cy + $r * [Math]::Sin($sRad)
+    $ex = $cx + $r * [Math]::Cos($eRad)
+    $ey = $cy + $r * [Math]::Sin($eRad)
+    $large = if ($sweepDeg -gt 180.0) { 1 } else { 0 }
+    $pathStr = "M {0},{1} A {2},{2} 0 {3} 1 {4},{5}" -f `
+        $sx.ToString("0.##", $inv),
+        $sy.ToString("0.##", $inv),
+        $r.ToString("0.##", $inv),
+        $large,
+        $ex.ToString("0.##", $inv),
+        $ey.ToString("0.##", $inv)
+    return [System.Windows.Media.Geometry]::Parse($pathStr)
+}
+
+function Format-ClaudeQuotaResetInfo($win, [string]$kind) {
+    if (-not $win) { return @{ Label = "—"; Countdown = "" } }
+    $ms = 0L
+    if ($null -ne $win.resetsAtMs -and [long]$win.resetsAtMs -gt 0) {
+        $ms = [long]$win.resetsAtMs
+    } elseif ($win.resetsAt) {
+        try { $ms = ([DateTimeOffset]::Parse([string]$win.resetsAt)).ToUnixTimeMilliseconds() } catch { $ms = 0L }
+    }
+    if ($ms -le 0) { return @{ Label = "—"; Countdown = "" } }
+
+    $dtLocal = [DateTimeOffset]::FromUnixTimeMilliseconds($ms).ToLocalTime()
+    $nowLocal = [DateTimeOffset]::Now
+    $diff = $dtLocal - $nowLocal
+    if ($diff.TotalMinutes -le 1) {
+        if ($kind -eq "5h") { return @{ Label = "即将重置"; Countdown = "即将重置" } }
+        return @{ Label = "即将重置"; Countdown = "即将重置" }
+    }
+
+    if ($kind -eq "5h") {
+        $totalMin = [int][Math]::Floor($diff.TotalMinutes)
+        $h = [int][Math]::Floor($totalMin / 60)
+        $m = $totalMin % 60
+        $lbl = if ($h -gt 0) { "${h}h${m}m 后重置" } else { "${m}m 后重置" }
+        return @{ Label = $lbl; Countdown = $lbl }
+    }
+
+    $dowNames = @("周日","周一","周二","周三","周四","周五","周六")
+    $dow = $dowNames[[int]$dtLocal.DayOfWeek]
+    $timeStr = $dtLocal.ToString("HH:mm")
+    $days = [int][Math]::Floor($diff.TotalDays)
+    $remH = [int][Math]::Floor($diff.TotalHours) % 24
+    $remM = [int][Math]::Floor($diff.TotalMinutes) % 60
+    $cd = if ($days -gt 0) { "剩 ${days}天 ${remH}h" } elseif ($remH -gt 0) { "剩 ${remH}h${remM}m" } else { "剩 ${remM}m" }
+    return @{ Label = "$dow $timeStr"; Countdown = $cd }
+}
+
+function Format-ClaudeQuotaUpdatedLabel($obj) {
+    if (-not $obj) { return "" }
+    $st = [string]$obj.status
+    if ($st -eq "stale") { return "缓存" }
+    $ts = 0L
+    if ($null -ne $obj.fetchedAt -and [long]$obj.fetchedAt -gt 0) { $ts = [long]$obj.fetchedAt }
+    elseif ($null -ne $obj.observedAt -and [long]$obj.observedAt -gt 0) { $ts = [long]$obj.observedAt }
+    if ($ts -le 0) { return "" }
+    $ageSec = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $ts) / 1000.0
+    if ($ageSec -lt 60) { return "刚刚" }
+    $mins = [int][Math]::Floor($ageSec / 60.0)
+    if ($mins -lt 60) { return "${mins}分钟前" }
+    $hrs = [int][Math]::Floor($mins / 60.0)
+    return "${hrs}小时前"
+}
+
+function Set-ClaudeQuotaThemeColors($t, $accentBrush, $subBrush, $mutedBrush, $bodyBrush, $badgeBg, $badgeFg) {
+    if (-not $ClaudeQuotaPanel -or -not $t) { return }
+    $charKey = if ($Themes.ContainsKey([string]$Config.Character)) { [string]$Config.Character } else { "claude" }
+    $barBrush   = $BrushConv.ConvertFromString($t.BarBrush)
+    $bar2Brush  = $BrushConv.ConvertFromString((Get-ClaudeSecondaryBarHex $charKey))
+    $trackBrush = $BrushConv.ConvertFromString($t.TrackBg)
+    $divBrush   = $BrushConv.ConvertFromString($t.HeaderDivider)
+    $ringFill   = New-Object System.Windows.Media.SolidColorBrush (New-AlphaColor 0x66 $t.HeaderGrad0)
+
+    if ($ClaudeQuotaHeaderBanner) { $ClaudeQuotaHeaderBanner.BorderBrush = $divBrush }
+    if ($ClaudeHeaderGradStop0)   { $ClaudeHeaderGradStop0.Color = $ColorConv.ConvertFromString($t.HeaderGrad0) }
+    if ($ClaudeHeaderGradStop1)   { $ClaudeHeaderGradStop1.Color = $ColorConv.ConvertFromString($t.BubbleBg) }
+    if ($ClaudeQuotaHeader)       { $ClaudeQuotaHeader.Foreground = $accentBrush }
+    if ($ClaudePlanBadge)         { $ClaudePlanBadge.Background = $badgeBg }
+    if ($ClaudePlanText)          { $ClaudePlanText.Foreground = $badgeFg }
+    if ($ClaudeUpdatedText)       { $ClaudeUpdatedText.Foreground = $mutedBrush }
+    if ($RefreshClaudeQuotaBtn)   { $RefreshClaudeQuotaBtn.Foreground = $accentBrush; $RefreshClaudeQuotaBtn.BorderBrush = $divBrush }
+    if ($ClaudeDualOuterTrack)    { $ClaudeDualOuterTrack.Stroke = $trackBrush }
+    if ($ClaudeDualInnerTrack)    { $ClaudeDualInnerTrack.Stroke = $trackBrush }
+    if ($ClaudeDualDivider)       { $ClaudeDualDivider.Fill = $divBrush }
+    if ($Claude5hLabel)           { $Claude5hLabel.Foreground = $bodyBrush }
+    if ($Claude5hReset)           { $Claude5hReset.Foreground = $mutedBrush }
+    if ($Claude7dLabel)           { $Claude7dLabel.Foreground = $bodyBrush }
+    if ($Claude7dReset)           { $Claude7dReset.Foreground = $mutedBrush }
+    if ($ClaudeWeeklyFill)        { $ClaudeWeeklyFill.Fill = $ringFill }
+    if ($ClaudeWeeklyTrack)       { $ClaudeWeeklyTrack.Stroke = $trackBrush }
+    if ($ClaudeWeeklyLabel)       { $ClaudeWeeklyLabel.Foreground = $bodyBrush }
+    if ($ClaudeWeeklyBarTrack)    { $ClaudeWeeklyBarTrack.Background = $trackBrush }
+    if ($ClaudeWeeklyReset)       { $ClaudeWeeklyReset.Foreground = $mutedBrush }
+    if ($ClaudeWeeklyCountdown)   { $ClaudeWeeklyCountdown.Foreground = $subBrush }
+    if ($ClaudeEmptyRing)         { $ClaudeEmptyRing.Fill = $ringFill; $ClaudeEmptyRing.Stroke = $trackBrush }
+    if ($ClaudeEmptyTitle)        { $ClaudeEmptyTitle.Foreground = $bodyBrush }
+    if ($ClaudeEmptySub)          { $ClaudeEmptySub.Foreground = $mutedBrush }
+    if ($ClaudeQuotaFooter)       { $ClaudeQuotaFooter.BorderBrush = $divBrush }
+
+    if ($script:lastClaudeQuotaObj) {
+        Apply-ClaudeQuotaObject $script:lastClaudeQuotaObj
+    } else {
+        if ($ClaudeQuotaRibbon)    { $ClaudeQuotaRibbon.Background = $barBrush }
+        if ($ClaudeDualOuterArc)   { $ClaudeDualOuterArc.Stroke = $bar2Brush }
+        if ($ClaudeDualInnerArc)   { $ClaudeDualInnerArc.Stroke = $barBrush }
+        if ($ClaudeWeeklyArc)      { $ClaudeWeeklyArc.Stroke = $barBrush }
+        if ($ClaudeFooterText)     { $ClaudeFooterText.Foreground = $subBrush }
+    }
+}
+
+function Sync-ClaudeQuotaFontScale {
+    if (-not $ClaudeQuotaPanel) { return }
+    $fs = if ($Config.FontScale) { [double]$Config.FontScale } else { 1.0 }
+    if ($fs -lt 0.80) { $fs = 0.80 }
+    if ($fs -gt 1.40) { $fs = 1.40 }
+    $hdrFs  = [Math]::Min(1.12, $fs)
+    $rowFs  = [Math]::Min(1.10, $fs)
+    $subFs  = [Math]::Min(1.08, $fs)
+    $pctFs  = [Math]::Min(1.08, $fs)
+    $bigPct = [Math]::Min(1.06, $fs)
+
+    if ($ClaudeQuotaHeader)     { $ClaudeQuotaHeader.FontSize     = [Math]::Round(12.0 * $hdrFs, 2) }
+    if ($ClaudePlanText)        { $ClaudePlanText.FontSize        = [Math]::Round(9.0 * $subFs, 2) }
+    if ($ClaudeStatusChipText)  { $ClaudeStatusChipText.FontSize  = [Math]::Round(8.8 * $subFs, 2) }
+    if ($ClaudeUpdatedText)     { $ClaudeUpdatedText.FontSize     = [Math]::Round(9.0 * $subFs, 2) }
+    if ($Claude5hLabel)         { $Claude5hLabel.FontSize         = [Math]::Round(10.8 * $rowFs, 2) }
+    if ($Claude5hReset)         { $Claude5hReset.FontSize         = [Math]::Round(8.8 * $subFs, 2) }
+    if ($Claude5hPct)           { $Claude5hPct.FontSize           = [Math]::Round(16.2 * $pctFs, 2) }
+    if ($Claude7dLabel)         { $Claude7dLabel.FontSize         = [Math]::Round(10.8 * $rowFs, 2) }
+    if ($Claude7dReset)         { $Claude7dReset.FontSize         = [Math]::Round(8.8 * $subFs, 2) }
+    if ($Claude7dPct)           { $Claude7dPct.FontSize           = [Math]::Round(16.2 * $pctFs, 2) }
+    if ($ClaudeWeeklyLabel)     { $ClaudeWeeklyLabel.FontSize     = [Math]::Round(11.2 * $rowFs, 2) }
+    if ($ClaudeWeeklyPct)       { $ClaudeWeeklyPct.FontSize       = [Math]::Round(22.0 * $bigPct, 2) }
+    if ($ClaudeWeeklyReset)     { $ClaudeWeeklyReset.FontSize     = [Math]::Round(9.2 * $subFs, 2) }
+    if ($ClaudeWeeklyCountdown) { $ClaudeWeeklyCountdown.FontSize = [Math]::Round(9.2 * $subFs, 2) }
+    if ($ClaudeEmptyTitle)      { $ClaudeEmptyTitle.FontSize      = [Math]::Round(11.4 * $rowFs, 2) }
+    if ($ClaudeEmptySub)        { $ClaudeEmptySub.FontSize        = [Math]::Round(9.4 * $subFs, 2) }
+    if ($ClaudeFooterText)      { $ClaudeFooterText.FontSize      = [Math]::Round(9.3 * $subFs, 2) }
+}
+
+function Request-ClaudeQuotaRefresh([switch]$Silent) {
+    $now = [DateTime]::UtcNow
+    if ($Config.ClaudeQuotaEnabled -eq $false) {
+        Apply-ClaudeQuotaObject @{ ok = $false; status = "disabled"; layoutMode = "empty" }
+        return
+    }
+    if (-not $Silent -and $script:lastClaudeQuotaObj.errorCode -eq "HTTP_429" -and (Show-ClaudeQuotaRetryFeedback $script:lastClaudeQuotaObj $now)) { return }
+    if ($script:claudeQuotaRequestTimeout -and $now -le $script:claudeQuotaRequestTimeout) { return }
+    $span = ($now - $script:lastClaudeQuotaRefreshAt).TotalSeconds
+    if ($span -lt 5.0) {
+        if (-not $Silent -and $ClaudeUpdatedText) {
+            $rem = [int][Math]::Ceiling(5.0 - $span)
+            $ClaudeUpdatedText.Text = "冷却 ${rem}s"
+        }
+        return
+    }
+    try {
+        [System.IO.File]::WriteAllText($RefreshClaudeQuotaFlagPath, [DateTime]::UtcNow.Ticks.ToString(), [System.Text.Encoding]::UTF8)
+        $script:lastClaudeQuotaRefreshAt = $now
+        if (-not $Silent) {
+            $script:claudeQuotaRequestTimeout = $now.AddSeconds(15.0)
+            Set-RefreshButtonBusy $RefreshClaudeQuotaBtn $true
+            if ($ClaudeUpdatedText) { $ClaudeUpdatedText.Text = "刷新中..." }
+        }
+    } catch {
+        Log-Throttled "ClaudeQuotaRefresh" "写入 Claude 额度刷新标记失败：$($_.Exception.Message)" 30
+        if (-not $Silent) {
+            $script:claudeQuotaRequestTimeout = $null
+            Set-RefreshButtonBusy $RefreshClaudeQuotaBtn $false
+            if ($ClaudeUpdatedText) { $ClaudeUpdatedText.Text = "请求失败" }
+        }
+    }
+}
+
+function Build-ClaudeQuotaFooterText($obj) {
+    $parts = @()
+    $fiveExhausted = ($obj.fiveHour -and $null -ne $obj.fiveHour.remainingPercent -and [int]$obj.fiveHour.remainingPercent -le 0)
+    $weekExhausted = ($obj.sevenDay -and $null -ne $obj.sevenDay.remainingPercent -and [int]$obj.sevenDay.remainingPercent -le 0)
+    if ($fiveExhausted -and $weekExhausted) {
+        $parts += "5h 与每周额度耗尽"
+    } elseif ($fiveExhausted) {
+        $parts += "5h 额度耗尽"
+    } elseif ($weekExhausted) {
+        $parts += "每周额度耗尽"
+    } elseif ($obj.isLow) {
+        if ($obj.isFiveHourLow) { $parts += "5h 额度紧张" }
+        elseif ($obj.isSevenDayLow) { $parts += "每周额度紧张" }
+    }
+    if ($obj.extraUsage) {
+        if ([bool]$obj.extraUsage.isEnabled) {
+            if ($null -ne $obj.extraUsage.usedUsd) {
+                $usdStr = ([double]$obj.extraUsage.usedUsd).ToString("0.00", [System.Globalization.CultureInfo]::InvariantCulture)
+                $parts += "超额已开 `$$usdStr"
+            } else {
+                $parts += "超额按量已开启"
+            }
+        } elseif (-not $obj.isLow) {
+            $parts += "超额按量未开启"
+        }
+    }
+    if ($obj.sonnet -and $null -ne $obj.sonnet.remainingPercent) {
+        $parts += "Sonnet $([int]$obj.sonnet.remainingPercent)%"
+    }
+    if ($parts.Count -eq 0) {
+        return "数据来自本机 Claude Code 凭证"
+    }
+    return ($parts -join " · ")
+}
+
+function Apply-ClaudeQuotaObject($obj) {
+    if (-not $ClaudeQuotaPanel) { return }
+    $script:lastClaudeQuotaObj = $obj
+    if ($script:claudeQuotaRequestTimeout -and $obj.errorCode -eq "HTTP_429") {
+        [void](Show-ClaudeQuotaRetryFeedback $obj ([DateTime]::UtcNow))
+    }
+    $script:claudeQuotaRequestTimeout = $null
+    Set-RefreshButtonBusy $RefreshClaudeQuotaBtn $false
+
+    $t = Get-CurrentTheme
+    $charKey = if ($Themes.ContainsKey([string]$Config.Character)) { [string]$Config.Character } else { "claude" }
+    $accentBrush = $BrushConv.ConvertFromString($t.Accent)
+    $subBrush    = $BrushConv.ConvertFromString($t.SubText)
+    $mutedBrush  = $BrushConv.ConvertFromString($t.MutedText)
+    $barBrush    = $BrushConv.ConvertFromString($t.BarBrush)
+    $bar2Hex     = Get-ClaudeSecondaryBarHex $charKey
+    $bar2Brush   = $BrushConv.ConvertFromString($bar2Hex)
+    $critHex     = if ($t.QuotaCritical) { $t.QuotaCritical } else { "#FFCF3628" }
+    $critBrush   = $BrushConv.ConvertFromString($critHex)
+    $warnAmber   = $BrushConv.ConvertFromString("#FFF59E0B")
+    $warnAmberFg = $BrushConv.ConvertFromString("#FFB45309")
+    $warnAmberBg = $BrushConv.ConvertFromString("#22F59E0B")
+    $warnAmberBd = $BrushConv.ConvertFromString("#66F59E0B")
+
+    $isDisabled = ($Config.ClaudeQuotaEnabled -eq $false) -or ($obj -and [string]$obj.status -eq "disabled")
+    if ($isDisabled -or -not $obj -or (-not [bool]$obj.ok)) {
+        if ($ClaudeDualView)   { $ClaudeDualView.Visibility   = [System.Windows.Visibility]::Collapsed }
+        if ($ClaudeWeeklyView) { $ClaudeWeeklyView.Visibility = [System.Windows.Visibility]::Collapsed }
+        if ($ClaudeEmptyView)  { $ClaudeEmptyView.Visibility  = [System.Windows.Visibility]::Visible }
+        if ($ClaudePlanBadge)  { $ClaudePlanBadge.Visibility  = [System.Windows.Visibility]::Collapsed }
+        if ($ClaudeUpdatedText){ $ClaudeUpdatedText.Text      = "" }
+
+        $st = if ($isDisabled) { "disabled" } elseif ($obj -and $obj.status) { [string]$obj.status } else { "unauthenticated" }
+        $chipText = "未登录"
+        $titleText = "未检测到 Claude 登录"
+        $subText = "完成后点击右上 ↻ 刷新额度"
+        $footText = "不展示无法确认归属的旧额度缓存"
+        $ribbonBrush = $warnAmber
+
+        switch ($st) {
+            "disabled" {
+                $chipText = "已停用"
+                $titleText = "Claude 额度已停用"
+                $subText = "可在托盘的「额度显示」重新启用"
+                $footText = "已暂停本地凭证检测与额度轮询"
+                $ribbonBrush = $mutedBrush
+            }
+            "expired" {
+                $chipText = "凭证过期"
+                $titleText = "Claude 登录凭证已过期"
+                $subText = "请在 Claude Code 重新登录后点 ↻"
+                $footText = "已清除旧额度，避免展示失效或他号数据"
+                $ribbonBrush = $critBrush
+            }
+            "refreshing" {
+                $chipText = "刷新中"
+                $titleText = "正在读取 Claude 额度"
+                $subText = "请稍候，正在更新当前账号"
+                $footText = "已隐藏上次会话的额度"
+                $ribbonBrush = $mutedBrush
+            }
+            "rate_limited" {
+                $chipText = "限流退避"
+                $titleText = "请求过于频繁"
+                $subText = "已自动进入冷却，稍后将自动重试"
+                $footText = "为保护账号频率限制，暂不连续重试"
+                $ribbonBrush = $warnAmber
+            }
+            "error" {
+                $chipText = "异常"
+                $titleText = "Claude 额度拉取失败"
+                $subText = if ($obj.message) { [string]$obj.message } else { "请检查网络后点击右上 ↻ 重试" }
+                $footText = "本次查询失败，未展示过时或未知缓存"
+                $ribbonBrush = $critBrush
+            }
+        }
+
+        if ($ClaudeStatusChip) {
+            $ClaudeStatusChip.Visibility = [System.Windows.Visibility]::Visible
+            $ClaudeStatusChip.Background = $warnAmberBg
+            $ClaudeStatusChip.BorderBrush = $warnAmberBd
+        }
+        if ($ClaudeStatusChipText) { $ClaudeStatusChipText.Text = $chipText; $ClaudeStatusChipText.Foreground = $warnAmberFg }
+        if ($ClaudeEmptyTitle)     { $ClaudeEmptyTitle.Text = $titleText }
+        if ($ClaudeEmptySub)       { $ClaudeEmptySub.Text = $subText }
+        if ($ClaudeFooterText)     { $ClaudeFooterText.Text = $footText; $ClaudeFooterText.Foreground = $mutedBrush }
+        if ($ClaudeQuotaRibbon)    { $ClaudeQuotaRibbon.Background = $ribbonBrush }
+        Sync-ClaudeQuotaFontScale
+        return
+    }
+
+    # Authenticated OK / Stale state
+    if ($ClaudeStatusChip) { $ClaudeStatusChip.Visibility = [System.Windows.Visibility]::Collapsed }
+    $planLabel = if ($obj.planLabel) { [string]$obj.planLabel } else { "" }
+    if ($ClaudePlanBadge -and $ClaudePlanText) {
+        if (-not [string]::IsNullOrWhiteSpace($planLabel)) {
+            $ClaudePlanText.Text = $planLabel
+            $ClaudePlanBadge.Visibility = [System.Windows.Visibility]::Visible
+        } else {
+            $ClaudePlanBadge.Visibility = [System.Windows.Visibility]::Collapsed
+        }
+    }
+    if ($ClaudeUpdatedText) { $ClaudeUpdatedText.Text = Format-ClaudeQuotaUpdatedLabel $obj }
+
+    $isLow = [bool]$obj.isLow
+    $is5hLow = [bool]$obj.isFiveHourLow
+    $is7dLow = [bool]$obj.isSevenDayLow
+    if ($ClaudeQuotaRibbon) { $ClaudeQuotaRibbon.Background = if ($isLow) { $critBrush } else { $barBrush } }
+    if ($ClaudeFooterText) {
+        $ClaudeFooterText.Text = Build-ClaudeQuotaFooterText $obj
+        $ClaudeFooterText.Foreground = if ($isLow) { $critBrush } else { $subBrush }
+    }
+
+    $layout = if ($obj.layoutMode) { [string]$obj.layoutMode } else { "dual" }
+    if ($layout -eq "dual" -and $obj.fiveHour -and $obj.sevenDay) {
+        if ($ClaudeDualView)   { $ClaudeDualView.Visibility   = [System.Windows.Visibility]::Visible }
+        if ($ClaudeWeeklyView) { $ClaudeWeeklyView.Visibility = [System.Windows.Visibility]::Collapsed }
+        if ($ClaudeEmptyView)  { $ClaudeEmptyView.Visibility  = [System.Windows.Visibility]::Collapsed }
+
+        $p5 = [int]$obj.fiveHour.remainingPercent
+        $p7 = [int]$obj.sevenDay.remainingPercent
+        $c5Brush = if ($is5hLow) { $critBrush } else { $barBrush }
+        $c7Brush = if ($is7dLow) { $critBrush } else { $bar2Brush }
+        $c7TextBrush = if ($is7dLow) { $critBrush } else { $accentBrush }
+
+        if ($ClaudeDualOuterArc) {
+            $ClaudeDualOuterArc.Stroke = $c7Brush
+            $ClaudeDualOuterArc.Data = Build-ClaudeQuotaArcGeometry 34 34 28.0 $p7
+        }
+        if ($ClaudeDualInnerArc) {
+            $ClaudeDualInnerArc.Stroke = $c5Brush
+            $ClaudeDualInnerArc.Data = Build-ClaudeQuotaArcGeometry 34 34 19.5 $p5
+        }
+        $r5 = Format-ClaudeQuotaResetInfo $obj.fiveHour "5h"
+        $r7 = Format-ClaudeQuotaResetInfo $obj.sevenDay "7d"
+        if ($Claude5hDot)   { $Claude5hDot.Fill = $c5Brush }
+        if ($Claude5hReset) { $Claude5hReset.Text = $r5.Label }
+        if ($Claude5hPct)   { $Claude5hPct.Text = "$p5%"; $Claude5hPct.Foreground = $c5Brush }
+        if ($Claude7dDot)   { $Claude7dDot.Fill = $c7Brush }
+        if ($Claude7dReset) { $Claude7dReset.Text = $r7.Label }
+        if ($Claude7dPct)   { $Claude7dPct.Text = "$p7%"; $Claude7dPct.Foreground = $c7TextBrush }
+    } else {
+        # Scheme B: Single thick outer ring + 30px role stamp + gradient mini progress bar & countdown (no extra badge)
+        if ($ClaudeDualView)   { $ClaudeDualView.Visibility   = [System.Windows.Visibility]::Collapsed }
+        if ($ClaudeWeeklyView) { $ClaudeWeeklyView.Visibility = [System.Windows.Visibility]::Visible }
+        if ($ClaudeEmptyView)  { $ClaudeEmptyView.Visibility  = [System.Windows.Visibility]::Collapsed }
+
+        $useFiveHour = ($layout -eq "five_hour_only" -and $obj.fiveHour -and (-not $obj.sevenDay))
+        $win = if ($useFiveHour) { $obj.fiveHour } else { $obj.sevenDay }
+        $pct = if ($win) { [int]$win.remainingPercent } else { 0 }
+        $singleLow = if ($useFiveHour) { $is5hLow } else { $is7dLow }
+        $ringBrush = if ($singleLow) { $critBrush } else { $barBrush }
+        $pctBrush  = if ($singleLow) { $critBrush } else { $accentBrush }
+
+        if ($ClaudeWeeklyLabel) { $ClaudeWeeklyLabel.Text = if ($useFiveHour) { "5 小时剩余" } else { "每周剩余" } }
+        if ($ClaudeWeeklyArc) {
+            $ClaudeWeeklyArc.Stroke = $ringBrush
+            $ClaudeWeeklyArc.Data = Build-ClaudeQuotaArcGeometry 34 34 26.5 $pct
+        }
+        if ($ClaudeWeeklyPct) {
+            $ClaudeWeeklyPct.Text = "$pct%"
+            $ClaudeWeeklyPct.Foreground = $pctBrush
+        }
+        if ($ClaudeWeeklyBarFillCol -and $ClaudeWeeklyBarRemCol) {
+            $fillW = [Math]::Max(0.0, [Math]::Min(100.0, [double]$pct))
+            $ClaudeWeeklyBarFillCol.Width = [System.Windows.GridLength]::new($fillW, [System.Windows.GridUnitType]::Star)
+            $ClaudeWeeklyBarRemCol.Width  = [System.Windows.GridLength]::new([Math]::Max(0.0, 100.0 - $fillW), [System.Windows.GridUnitType]::Star)
+        }
+        if ($ClaudeWeeklyBarStop0 -and $ClaudeWeeklyBarStop1) {
+            if ($singleLow) {
+                $ClaudeWeeklyBarStop0.Color = $ColorConv.ConvertFromString($critHex)
+                $ClaudeWeeklyBarStop1.Color = $ColorConv.ConvertFromString($critHex)
+            } else {
+                $ClaudeWeeklyBarStop0.Color = $ColorConv.ConvertFromString($bar2Hex)
+                $ClaudeWeeklyBarStop1.Color = $ColorConv.ConvertFromString($t.BarBrush)
+            }
+        }
+        $ri = Format-ClaudeQuotaResetInfo $win ($(if ($useFiveHour) { "5h" } else { "7d" }))
+        if ($ClaudeWeeklyReset)     { $ClaudeWeeklyReset.Text = if ($useFiveHour) { $ri.Label } else { "$($ri.Label) 重置" } }
+        if ($ClaudeWeeklyCountdown) { $ClaudeWeeklyCountdown.Text = if ($useFiveHour) { "" } else { $ri.Countdown } }
+    }
+    Sync-ClaudeQuotaFontScale
+}
+
+function Get-NextBubbleCycleMode([string]$cur) {
+    $order = [System.Collections.Generic.List[string]]::new()
+    if ($Config.CodexQuotaEnabled -ne $false) { $order.Add("quota") }
+    if ($Config.ClaudeQuotaEnabled -ne $false) { $order.Add("claude") }
+    if ($Config.DeepSeekBalanceEnabled -ne $false) { $order.Add("deepseek") }
+    $order.Add("quote")
+    $idx = $order.IndexOf($cur)
+    if ($idx -lt 0) { return $order[0] }
+    return $order[($idx + 1) % $order.Count]
+}
+
+function Ensure-ValidDefaultBubbleMode {
+    $Config.BubbleMode = Get-ValidDefaultBubbleMode
+    if ($script:currentBubblePanel -notin @("quota", "claude", "deepseek") -or (Test-BubbleModeEnabled $script:currentBubblePanel)) { return }
+
+    Stop-UserBubbleInspection
+    if ($script:agentBusy) {
+        Set-ActiveBubblePanel "work"
+        if ($script:isBubbleOpen -and (-not $script:manualBubbleHidden)) { Show-Bubble 0 }
+    } else {
+        Set-ActiveBubblePanel $Config.BubbleMode
+        if ($script:isBubbleOpen) {
+            if ($Config.BubbleMode -eq "quote") {
+                Set-QuoteDisplayText (Get-RandomCharacterQuote $Config.Character) -Animate
+            }
+            Show-Bubble 5.5
+        }
+    }
+}
+
+function Sync-QuotaDisplayMenus {
+    $showCodex  = ($Config.CodexQuotaEnabled -ne $false)
+    $showClaude = ($Config.ClaudeQuotaEnabled -ne $false)
+    $showDsh    = ($Config.DeepSeekBalanceEnabled -ne $false)
+
+    if ($script:TrayMenu -and $script:TrayMenu.Tag) {
+        $tm = $script:TrayMenu.Tag
+        if ($tm.CodexEnable)  { $tm.CodexEnable.Checked  = $showCodex }
+        if ($tm.ClaudeEnable) { $tm.ClaudeEnable.Checked = $showClaude }
+        if ($tm.DshEnable)    { $tm.DshEnable.Checked    = $showDsh }
+        if ($tm.QuotaItem)    { $tm.QuotaItem.Available    = $showCodex }
+        if ($tm.ClaudeItem)   { $tm.ClaudeItem.Available   = $showClaude }
+        if ($tm.DeepSeekItem) { $tm.DeepSeekItem.Available = $showDsh }
+        if ($tm.DefQuota)     { $tm.DefQuota.Available     = $showCodex }
+        if ($tm.DefClaude)    { $tm.DefClaude.Available    = $showClaude }
+        if ($tm.DefDeepseek)  { $tm.DefDeepseek.Available  = $showDsh }
+    }
+    if ($script:WpfShowQuotaItem)       { $script:WpfShowQuotaItem.Visibility       = if ($showCodex)  { 'Visible' } else { 'Collapsed' } }
+    if ($script:WpfShowClaudeQuotaItem) { $script:WpfShowClaudeQuotaItem.Visibility = if ($showClaude) { 'Visible' } else { 'Collapsed' } }
+    if ($script:WpfShowDeepSeekItem)    { $script:WpfShowDeepSeekItem.Visibility    = if ($showDsh)    { 'Visible' } else { 'Collapsed' } }
+    if ($Window -and $Window.ContextMenu) {
+        foreach ($item in $Window.ContextMenu.Items) {
+            if ($item.Tag -eq "BubbleDefaultMenu") {
+                foreach ($choice in $item.Items) {
+                    $k = [string]$choice.Tag
+                    if ($k -eq "quota")       { $choice.Visibility = if ($showCodex)  { 'Visible' } else { 'Collapsed' } }
+                    elseif ($k -eq "claude")  { $choice.Visibility = if ($showClaude) { 'Visible' } else { 'Collapsed' } }
+                    elseif ($k -eq "deepseek"){ $choice.Visibility = if ($showDsh)    { 'Visible' } else { 'Collapsed' } }
+                }
+            }
+        }
+    }
+}
+
+# ============================================================================
+# 9.6. Auto-Start, Manual Update Check & Focus Waiting Agent Window
+# ============================================================================
+$script:AutoStartRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$script:AutoStartRegName = "AgentPet"
+$script:GitHubRepoSlug   = "uoweme325/AgentPet"
+$script:GitHubLatestApi  = "https://api.github.com/repos/uoweme325/AgentPet/releases/latest"
+$script:GitHubReleasesUrl = "https://github.com/uoweme325/AgentPet/releases"
+$script:updateCheckInFlight = $false
+
+function Get-AutoStartCommand {
+    $vbs = Join-Path $BaseDir "launch.vbs"
+    return "wscript.exe `"$vbs`""
+}
+
+function Get-AutoStartEnabled(
+    [string]$RegistryPath = $script:AutoStartRegPath,
+    [string]$ValueName = $script:AutoStartRegName
+) {
+    try {
+        if (-not (Test-Path -LiteralPath $RegistryPath -ErrorAction Stop)) { return $false }
+        $props = Get-ItemProperty -LiteralPath $RegistryPath -ErrorAction Stop
+        $command = [string]$props.$ValueName
+        return [string]::Equals($command.Trim(), (Get-AutoStartCommand), [StringComparison]::OrdinalIgnoreCase)
+    } catch {
+        return $false
+    }
+}
+
+function Set-AutoStartEnabled(
+    [bool]$Enable,
+    [string]$RegistryPath = $script:AutoStartRegPath,
+    [string]$ValueName = $script:AutoStartRegName
+) {
+    try {
+        if ($Enable) {
+            if (-not (Test-Path -LiteralPath $RegistryPath -ErrorAction Stop)) {
+                [void](New-Item -Path $RegistryPath -Force -ErrorAction Stop)
+            }
+            $command = Get-AutoStartCommand
+            Set-ItemProperty -LiteralPath $RegistryPath -Name $ValueName -Value $command -Type String -Force -ErrorAction Stop
+        } elseif (Test-Path -LiteralPath $RegistryPath -ErrorAction Stop) {
+            $props = Get-ItemProperty -LiteralPath $RegistryPath -ErrorAction Stop
+            if ($null -ne $props.PSObject.Properties[$ValueName]) {
+                Remove-ItemProperty -LiteralPath $RegistryPath -Name $ValueName -Force -ErrorAction Stop
+            }
+        }
+        return $true
+    } catch {
+        Log-Throttled "AutoStart" "修改开机自启失败：$($_.Exception.Message)" 10
+        return $false
+    }
+}
+
+function Compare-SemVer([string]$Current, [string]$Latest) {
+    $number = '(?:0|[1-9][0-9]*)'
+    $parts = '[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*'
+    $pattern = "\A[vV]?(?<core>$number\.$number\.$number)(?:-(?<pre>$parts))?(?:\+$parts)?\z"
+    $left = [regex]::Match($Current.Trim(), $pattern)
+    $right = [regex]::Match($Latest.Trim(), $pattern)
+    if (-not $left.Success -or -not $right.Success) { return $null }
+
+    $leftPre = $left.Groups['pre'].Value
+    $rightPre = $right.Groups['pre'].Value
+    if ($leftPre -match '(?:^|\.)0[0-9]+(?:\.|$)' -or $rightPre -match '(?:^|\.)0[0-9]+(?:\.|$)') { return $null }
+
+    # Valid numeric identifiers have no leading zeroes, so length then ordinal comparison works without overflow.
+    $leftCore = $left.Groups['core'].Value.Split('.')
+    $rightCore = $right.Groups['core'].Value.Split('.')
+    for ($i = 0; $i -lt $leftCore.Count; $i++) {
+        $comparison = $leftCore[$i].Length.CompareTo($rightCore[$i].Length)
+        if ($comparison -eq 0) { $comparison = [Math]::Sign([string]::CompareOrdinal($leftCore[$i], $rightCore[$i])) }
+        if ($comparison -ne 0) { return $comparison }
+    }
+
+    if (-not $leftPre -or -not $rightPre) {
+        return ([int][bool]$rightPre).CompareTo([int][bool]$leftPre)
+    }
+    $leftIdentifiers = $leftPre.Split('.')
+    $rightIdentifiers = $rightPre.Split('.')
+    for ($i = 0; $i -lt [Math]::Min($leftIdentifiers.Count, $rightIdentifiers.Count); $i++) {
+        $a = $leftIdentifiers[$i]
+        $b = $rightIdentifiers[$i]
+        $aIsNumber = $a -match '\A[0-9]+\z'
+        $bIsNumber = $b -match '\A[0-9]+\z'
+        if ($aIsNumber -ne $bIsNumber) { return ([int]$bIsNumber).CompareTo([int]$aIsNumber) }
+        if ($aIsNumber) {
+            $comparison = $a.Length.CompareTo($b.Length)
+            if ($comparison -ne 0) { return $comparison }
+        }
+        $comparison = [Math]::Sign([string]::CompareOrdinal($a, $b))
+        if ($comparison -ne 0) { return $comparison }
+    }
+    return $leftIdentifiers.Count.CompareTo($rightIdentifiers.Count)
+}
+
+function Test-SafeGitHubReleaseUrl([string]$Url) {
+    $uri = $null
+    if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri)) { return $false }
+    if ($uri.Scheme -ne "https" -or $uri.Host -ne "github.com" -or (-not $uri.IsDefaultPort) -or $uri.UserInfo -or $uri.Query -or $uri.Fragment) {
+        return $false
+    }
+    $releasePath = [regex]::Escape("/$script:GitHubRepoSlug/releases")
+    return $uri.AbsolutePath -match "\A$releasePath(?:/latest|/tag/(?:[0-9A-Za-z.+_-]|%2B)+)?/?\z"
+}
+
+function Format-ReleaseNotesPreview([string]$Body, [int]$MaxLines = 6) {
+    if ([string]::IsNullOrWhiteSpace($Body)) { return "" }
+    $lines = ($Body -split "`r?`n") | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" -and $_ -notmatch '^#{1,3}\s*$' }
+    $picked = @($lines | Select-Object -First $MaxLines)
+    if ($picked.Count -eq 0) { return "" }
+    $preview = $picked -join "`n"
+    if ($preview.Length -gt 320) { $preview = $preview.Substring(0, 317) + "..." }
+    return $preview
+}
+
+function Show-AgentPetUpdateDialog {
+    param(
+        [string]$Kind = "info",          # "latest" | "update" | "error" | "info"
+        [string]$Heading = "检查更新",
+        [string]$Message = "",
+        [string]$CurrentVersion = "",
+        [string]$LatestVersion = "",
+        [string]$Notes = "",
+        [string]$PrimaryText = "知道了",
+        [string]$SecondaryText = ""
+    )
+    try {
+        $t = Get-CurrentTheme
+        $bgHex      = if ($t.BubbleBg)      { [string]$t.BubbleBg }      else { "#FFFBF5" }
+        $borderHex  = if ($t.BubbleBorder)  { [string]$t.BubbleBorder }  else { "#F0DCC8" }
+        $accentHex  = if ($t.Accent)        { [string]$t.Accent }        else { "#D97736" }
+        $badgeBgHex = if ($t.BadgeBg)       { [string]$t.BadgeBg }       else { "#FFF0E2" }
+        $hoverHex   = if ($t.HoverBg)       { [string]$t.HoverBg }       else { "#FCE6D4" }
+        $bodyHex    = if ($t.BodyText)      { [string]$t.BodyText }      else { "#33261E" }
+        $mutedHex   = if ($t.MutedText)     { [string]$t.MutedText }     else { "#8A7668" }
+        $dividerHex = if ($t.HeaderDivider) { [string]$t.HeaderDivider } else { "#EFE2D4" }
+
+        $statusStyle = switch ($Kind) {
+            "latest" { @{ Glyph = "M 6,13 L 10.5,17.5 L 18.5,8.5"; IconBg = "#E8F7EE"; IconFg = "#1E8E5A"; PillText = "已是最新" } }
+            "update" { @{ Glyph = "M 12,18 V 7 M 7.5,11.5 L 12,7 L 16.5,11.5"; IconBg = $badgeBgHex; IconFg = $accentHex; PillText = "有新版本" } }
+            "error"  { @{ Glyph = "M 12,7.5 V 13.5 M 12,17 V 17.2"; IconBg = "#FDECEC"; IconFg = "#C94452"; PillText = "检查失败" } }
+            default  { @{ Glyph = "M 12,11 V 17 M 12,7.5 V 7.7"; IconBg = $badgeBgHex; IconFg = $accentHex; PillText = "提示" } }
+        }
+
+        $xaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="AgentPet 检查更新"
+        Width="424" SizeToContent="Height"
+        WindowStyle="None" ResizeMode="NoResize"
+        AllowsTransparency="True" Background="Transparent"
+        WindowStartupLocation="CenterScreen"
+        ShowInTaskbar="False" Topmost="True"
+        FontFamily="Microsoft YaHei UI, Segoe UI" UseLayoutRounding="True">
+  <Window.Resources>
+    <Style x:Key="PrimaryBtn" TargetType="Button">
+      <Setter Property="Background" Value="$accentHex"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Padding" Value="18,8"/>
+      <Setter Property="MinWidth" Value="88"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="9" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bd" Property="Opacity" Value="0.88"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="Bd" Property="Opacity" Value="0.76"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="SecondaryBtn" TargetType="Button">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Foreground" Value="$bodyHex"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="Padding" Value="15,8"/>
+      <Setter Property="MinWidth" Value="78"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="BorderBrush" Value="$dividerHex"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="9" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="$hoverHex"/>
+                <Setter Property="Foreground" Value="$accentHex"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="Bd" Property="Opacity" Value="0.78"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="CloseIconBtn" TargetType="Button">
+      <Setter Property="Width" Value="28"/>
+      <Setter Property="Height" Value="28"/>
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Foreground" Value="$mutedHex"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="8">
+              <Path Data="M 9,9 L 17,17 M 17,9 L 9,17" Width="26" Height="26"
+                    Stroke="{TemplateBinding Foreground}" StrokeThickness="1.6"
+                    StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="$hoverHex"/>
+                <Setter Property="Foreground" Value="$accentHex"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </Window.Resources>
+  <Grid Margin="18">
+    <Border Background="$bgHex" BorderBrush="$borderHex" BorderThickness="1.2" CornerRadius="16">
+      <Border.Effect>
+        <DropShadowEffect BlurRadius="22" ShadowDepth="4" Direction="270" Opacity="0.16" Color="#201830"/>
+      </Border.Effect>
+      <StackPanel>
+        <!-- Top Brand / Drag Header -->
+        <Grid x:Name="DragBar" Background="Transparent" Margin="20,14,12,8">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+            <Ellipse Width="7" Height="7" Fill="$accentHex" Margin="0,0,7,0" VerticalAlignment="Center"/>
+            <TextBlock Text="AgentPet · 检查更新" FontSize="12" FontWeight="SemiBold" Foreground="$mutedHex" VerticalAlignment="Center"/>
+          </StackPanel>
+          <Button x:Name="CloseBtn" Grid.Column="1" Style="{StaticResource CloseIconBtn}" ToolTip="关闭"/>
+        </Grid>
+
+        <!-- Main Status Row -->
+        <Grid Margin="20,4,20,12">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+          </Grid.ColumnDefinitions>
+          <Border Width="42" Height="42" CornerRadius="21" Background="$($statusStyle.IconBg)" VerticalAlignment="Top" Margin="0,2,14,0">
+            <Path Data="$($statusStyle.Glyph)" Width="24" Height="24" Stretch="None"
+                  Stroke="$($statusStyle.IconFg)" StrokeThickness="2.2"
+                  StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                  HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          </Border>
+          <StackPanel Grid.Column="1" VerticalAlignment="Center">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,0,4">
+              <TextBlock x:Name="HeadingText" FontSize="16" FontWeight="Bold" Foreground="$bodyHex" VerticalAlignment="Center"/>
+              <Border Background="$($statusStyle.IconBg)" CornerRadius="9" Padding="8,2" Margin="8,0,0,0" VerticalAlignment="Center">
+                <TextBlock Text="$($statusStyle.PillText)" FontSize="10.5" FontWeight="SemiBold" Foreground="$($statusStyle.IconFg)"/>
+              </Border>
+            </StackPanel>
+            <TextBlock x:Name="MessageText" FontSize="13" Foreground="$mutedHex" TextWrapping="Wrap" LineHeight="20"/>
+          </StackPanel>
+        </Grid>
+
+        <!-- Version Comparison Strip -->
+        <Border x:Name="VersionStrip" Visibility="Collapsed" Margin="20,0,20,12" Padding="12,10"
+                Background="$badgeBgHex" CornerRadius="10">
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto"/>
+              <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <StackPanel HorizontalAlignment="Center">
+              <TextBlock Text="当前版本" FontSize="11" Foreground="$mutedHex" HorizontalAlignment="Center"/>
+              <TextBlock x:Name="CurVerText" FontSize="14.5" FontWeight="Bold" Foreground="$bodyHex" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+            </StackPanel>
+            <Border Grid.Column="1" Width="1" Background="$dividerHex" Margin="8,4"/>
+            <StackPanel Grid.Column="2" HorizontalAlignment="Center">
+              <TextBlock Text="发布页最新" FontSize="11" Foreground="$mutedHex" HorizontalAlignment="Center"/>
+              <TextBlock x:Name="LatestVerText" FontSize="14.5" FontWeight="Bold" Foreground="$accentHex" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+            </StackPanel>
+          </Grid>
+        </Border>
+
+        <!-- Release Notes Card -->
+        <Border x:Name="NotesCard" Visibility="Collapsed" Margin="20,0,20,12" Padding="12,10"
+                Background="#70FFFFFF" BorderBrush="$dividerHex" BorderThickness="1" CornerRadius="10">
+          <StackPanel>
+            <TextBlock x:Name="NotesTitle" Text="更新要点" FontSize="11.5" FontWeight="SemiBold" Foreground="$mutedHex" Margin="0,0,0,5"/>
+            <ScrollViewer MaxHeight="120" VerticalScrollBarVisibility="Auto">
+              <TextBlock x:Name="NotesText" FontSize="12.5" Foreground="$bodyHex" TextWrapping="Wrap" LineHeight="19"/>
+            </ScrollViewer>
+          </StackPanel>
+        </Border>
+
+        <!-- Footer Buttons -->
+        <Border BorderBrush="$dividerHex" BorderThickness="0,1,0,0" Margin="20,2,20,0" Padding="0,12,0,16">
+          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button x:Name="SecondaryBtn" Style="{StaticResource SecondaryBtn}" Visibility="Collapsed" Margin="0,0,8,0"/>
+            <Button x:Name="PrimaryBtn" Style="{StaticResource PrimaryBtn}"/>
+          </StackPanel>
+        </Border>
+      </StackPanel>
+    </Border>
+  </Grid>
+</Window>
+"@
+        $dlg = [System.Windows.Markup.XamlReader]::Parse($xaml)
+        $dlg.FindName("HeadingText").Text = $Heading
+        $msgEl = $dlg.FindName("MessageText")
+        if ([string]::IsNullOrWhiteSpace($Message)) {
+            $msgEl.Visibility = [System.Windows.Visibility]::Collapsed
+        } else {
+            $msgEl.Text = $Message
+        }
+        if ($CurrentVersion -or $LatestVersion) {
+            $dlg.FindName("VersionStrip").Visibility = [System.Windows.Visibility]::Visible
+            $dlg.FindName("CurVerText").Text = if ($CurrentVersion) { $CurrentVersion } else { "--" }
+            $dlg.FindName("LatestVerText").Text = if ($LatestVersion) { $LatestVersion } else { "--" }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($Notes)) {
+            $dlg.FindName("NotesCard").Visibility = [System.Windows.Visibility]::Visible
+            $dlg.FindName("NotesTitle").Text = if ($Kind -eq "error") { "错误详情" } else { "更新要点" }
+            $dlg.FindName("NotesText").Text = $Notes
+        }
+        $priBtn = $dlg.FindName("PrimaryBtn")
+        $secBtn = $dlg.FindName("SecondaryBtn")
+        $closeBtn = $dlg.FindName("CloseBtn")
+        $dragBar = $dlg.FindName("DragBar")
+
+        $priBtn.Content = $PrimaryText
+        if (-not [string]::IsNullOrWhiteSpace($SecondaryText)) {
+            $secBtn.Content = $SecondaryText
+            $secBtn.Visibility = [System.Windows.Visibility]::Visible
+        }
+
+        $state = @{ Action = "close" }
+        $priBtn.Add_Click({ $state.Action = "primary"; $dlg.Close() })
+        $secBtn.Add_Click({ $state.Action = "secondary"; $dlg.Close() })
+        $closeBtn.Add_Click({ $state.Action = "close"; $dlg.Close() })
+        $dragBar.Add_MouseLeftButtonDown({
+            param($s, $e)
+            if ($e.LeftButton -eq [System.Windows.Input.MouseButtonState]::Pressed) {
+                try { $dlg.DragMove() } catch {}
+            }
+        })
+        $dlg.Add_KeyDown({
+            param($s, $e)
+            if ($e.Key -eq [System.Windows.Input.Key]::Escape) {
+                $state.Action = "close"
+                $dlg.Close()
+            } elseif ($e.Key -eq [System.Windows.Input.Key]::Enter) {
+                $state.Action = "primary"
+                $dlg.Close()
+            }
+        })
+        [void]$dlg.ShowDialog()
+        return [string]$state.Action
+    } catch {
+        $btn = if ($SecondaryText) { [System.Windows.MessageBoxButton]::YesNo } else { [System.Windows.MessageBoxButton]::OK }
+        $img = if ($Kind -eq "error") { [System.Windows.MessageBoxImage]::Warning } else { [System.Windows.MessageBoxImage]::Information }
+        $fallbackBody = @($Heading, $Message, $Notes) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+        $res = [System.Windows.MessageBox]::Show(($fallbackBody -join "`n`n"), "AgentPet 检查更新", $btn, $img)
+        if ($res -eq [System.Windows.MessageBoxResult]::Yes -or $res -eq [System.Windows.MessageBoxResult]::OK) { return "primary" }
+        return "close"
+    }
+}
+
+function Invoke-CheckForUpdates([string]$ApiUrl = $script:GitHubLatestApi) {
+    if ($script:updateCheckInFlight) {
+        [void](Show-AgentPetUpdateDialog -Kind "info" -Heading "正在检查更新" -Message "正在向 GitHub Release 查询最新版本，请稍候片刻…" -PrimaryText "好的")
+        return
+    }
+    $script:updateCheckInFlight = $true
+    $curVer = [string]$script:AppVersion
+    $fallbackUrl = [string]$script:GitHubReleasesUrl
+
+    $ps = [PowerShell]::Create()
+    $rs = [RunspaceFactory]::CreateRunspace()
+    $rs.Open()
+    $ps.Runspace = $rs
+
+    [void]$ps.AddScript({
+        param($url, $ver)
+        try {
+            [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+        } catch {}
+        try {
+            $headers = @{
+                "User-Agent" = "AgentPet/$ver"
+                "Accept"     = "application/vnd.github+json"
+            }
+            $resp = Invoke-RestMethod -Uri $url -Headers $headers -TimeoutSec 8 -ErrorAction Stop
+            return @{
+                Ok      = $true
+                TagName = [string]$resp.tag_name
+                HtmlUrl = [string]$resp.html_url
+                Body    = [string]$resp.body
+                Error   = ""
+            }
+        } catch {
+            return @{
+                Ok      = $false
+                TagName = ""
+                HtmlUrl = ""
+                Body    = ""
+                Error   = [string]$_.Exception.Message
+            }
+        }
+    }).AddArgument($ApiUrl).AddArgument($curVer)
+
+    $asyncResult = $ps.BeginInvoke()
+    $pollTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $pollTimer.Interval = [TimeSpan]::FromMilliseconds(120)
+    $pollTimer.Tag = @{ Ps = $ps; Rs = $rs; Async = $asyncResult; CurVer = $curVer; FallbackUrl = $fallbackUrl }
+    $pollTimer.Add_Tick({
+        param($sender, $e)
+        $ctx = $sender.Tag
+        if (-not $ctx.Async.IsCompleted) { return }
+        $sender.Stop()
+        $res = $null
+        try {
+            $out = $ctx.Ps.EndInvoke($ctx.Async)
+            if ($out -and $out.Count -gt 0) { $res = $out[0] }
+        } catch {
+            $res = @{ Ok = $false; Error = [string]$_.Exception.Message }
+        } finally {
+            try { $ctx.Ps.Dispose() } catch {}
+            try { $ctx.Rs.Close(); $ctx.Rs.Dispose() } catch {}
+            $script:updateCheckInFlight = $false
+        }
+
+        if (-not $res -or (-not $res.Ok)) {
+            $errMsg = if ($res -and $res.Error) { $res.Error } else { "无法连接到 GitHub Release 服务" }
+            $act = Show-AgentPetUpdateDialog `
+                -Kind "error" `
+                -Heading "检查更新失败" `
+                -Message "暂时无法获取发布信息，你可以直接在浏览器打开发布页手动查看。" `
+                -Notes $errMsg `
+                -PrimaryText "打开发布页" `
+                -SecondaryText "关闭"
+            if ($act -eq "primary") {
+                try { Start-Process $ctx.FallbackUrl } catch {}
+            }
+            return
+        }
+
+        $latestTag = [string]$res.TagName
+        $cmp = Compare-SemVer $ctx.CurVer $latestTag
+        if ($null -eq $cmp) {
+            [void](Show-AgentPetUpdateDialog `
+                -Kind "info" `
+                -Heading "未能识别版本号" `
+                -Message "发布页返回的版本号格式无法解析，请稍后再试。" `
+                -CurrentVersion "v$($ctx.CurVer)" `
+                -LatestVersion $(if ($latestTag) { $latestTag } else { "未知" }) `
+                -PrimaryText "知道了")
+            return
+        }
+
+        if ($cmp -lt 0) {
+            $preview = Format-ReleaseNotesPreview $res.Body 6
+            $targetUrl = if (Test-SafeGitHubReleaseUrl $res.HtmlUrl) { $res.HtmlUrl } else { $ctx.FallbackUrl }
+            $act = Show-AgentPetUpdateDialog `
+                -Kind "update" `
+                -Heading "发现新版本" `
+                -Message "已有更新的 AgentPet 发布版本，可前往 GitHub 下载更新。" `
+                -CurrentVersion "v$($ctx.CurVer)" `
+                -LatestVersion $latestTag `
+                -Notes $preview `
+                -PrimaryText "前往下载" `
+                -SecondaryText "稍后再说"
+            if ($act -eq "primary") {
+                try { Start-Process $targetUrl } catch {}
+            }
+        } else {
+            $act = Show-AgentPetUpdateDialog `
+                -Kind "latest" `
+                -Heading "当前已是最新版本" `
+                -Message "你正在使用最新版本的 AgentPet，无需更新。" `
+                -CurrentVersion "v$($ctx.CurVer)" `
+                -LatestVersion $latestTag `
+                -PrimaryText "知道了" `
+                -SecondaryText "查看发布页"
+            if ($act -eq "secondary") {
+                try { Start-Process $ctx.FallbackUrl } catch {}
+            }
+        }
+    })
+    $pollTimer.Start()
+}
+
+function Normalize-AgentSourceKey([string]$src) {
+    $s = ([string]$src).Trim().ToLowerInvariant()
+    if ($s -match 'antigravity|agy') { return "antigravity" }
+    if ($s -match 'codex') { return "codex" }
+    if ($s -match 'dsh|deepseek') { return "dsh" }
+    if ($s -match 'claude') { return "claude" }
+    return $s
+}
+
+function Get-AgentSourceDisplayName([string]$key, [string]$rawSource = "") {
+    switch ($key) {
+        "antigravity" { return "Antigravity" }
+        "codex"       { return "Codex" }
+        "dsh"         { return "DSH" }
+        "claude"      { return "Claude Code" }
+        default       { if ($rawSource) { return $rawSource } else { return "对应 Agent" } }
+    }
+}
+
+function Resolve-WaitingAgentTarget($statusObj) {
+    if (-not $statusObj -or $statusObj.state -notin @("approval", "waiting", "success", "done") -or
+        $statusObj.completion.outcome -in @("aborted", "failed")) { return $null }
+    # The monitor already selected the source this bubble represents.
+    $source = [string]$statusObj.source
+    $key = Normalize-AgentSourceKey $source
+    if ($key -notin @("antigravity", "codex", "dsh", "claude")) { return $null }
+    return @{
+        Key         = $key
+        DisplayName = Get-AgentSourceDisplayName $key $source
+        Hint        = [string]$statusObj.task
+    }
+}
+
+function Get-AgentWindowMatchScore([string]$sourceKey, [string]$processName, [string]$windowTitle, [string]$hintText = "", [string]$processPath = "") {
+    $p = ([string]$processName).Trim().ToLowerInvariant()
+    $t = ([string]$windowTitle).Trim().ToLowerInvariant()
+    $exePath = ([string]$processPath).Trim().ToLowerInvariant().Replace('/', '\')
+    if ([string]::IsNullOrWhiteSpace($p) -and [string]::IsNullOrWhiteSpace($t)) { return 0 }
+    if ($t -eq 'agentpet' -and $p -in @('powershell', 'pwsh', 'wscript')) { return 0 }
+
+    $score = 0
+    $isTerminalOrEditor = $p -in @("windowsterminal", "pwsh", "powershell", "cmd", "wezterm-gui", "alacritty", "code", "code - insiders", "cursor", "windsurf", "conhost", "mintty", "warp", "tabby")
+    $isBrowser = $p -in @("msedge", "chrome", "firefox", "brave", "opera", "vivaldi")
+    switch ($sourceKey) {
+        "antigravity" {
+            if ($p -eq "antigravity") { $score += 120 }
+            elseif ($p -match '^antigravity[-_ ]') { $score += 95 }
+            if (($score -gt 0 -or $isTerminalOrEditor) -and $t -match '\bantigravity\b') { $score += 80 }
+        }
+        "codex" {
+            if ($p -eq "codex") { $score += 120 }
+            elseif ($p -match '^codex[-_ ]') { $score += 95 }
+            elseif ($p -eq "chatgpt" -and ($exePath -match '(?:^|\\)openai\.codex(?:[_.\-\\]|$)|\\openai\\codex\\')) { $score += 120 }
+            if (($score -gt 0 -or $isTerminalOrEditor) -and $t -match '\bcodex\b') { $score += 85 }
+        }
+        "dsh" {
+            if ($p -in @("dsh", "deepseekhub", "deepseek-hub", "deepseek", "deepseek-harness", "deepseek harness")) { $score += 120 }
+            elseif ($p -match '^(dsh|deepseek)[-_ ]') { $score += 95 }
+            if (($score -gt 0 -or $isTerminalOrEditor -or $isBrowser) -and $t -match '\b(dsh|deepseek\s*(hub|harness))\b') { $score += 90 }
+            if ($score -eq 0 -and $isBrowser -and $Config.DshPort -gt 0 -and $t -match "(?<![a-z0-9.-])(?:127\.0\.0\.1|localhost|\[::1\]):$([int]$Config.DshPort)(?!\d)") {
+                $score += 75
+            }
+        }
+        "claude" {
+            if ($p -eq "claude") { $score += 120 }
+            elseif ($p -match '^claude[-_ ]') { $score += 95 }
+            if (($score -gt 0 -or $isTerminalOrEditor) -and $t -match '\bclaude\b') { $score += 80 }
+        }
+    }
+
+    if ($score -gt 0 -and -not [string]::IsNullOrWhiteSpace($hintText)) {
+        $hintTokens = ([string]$hintText -split '[\s/\\:：|·,，()（）\[\]]+') | Where-Object { $_.Length -ge 3 } | Select-Object -First 4
+        foreach ($tok in $hintTokens) {
+            if ($t.Contains($tok.ToLowerInvariant())) {
+                $score += 10
+                break
+            }
+        }
+    }
+    return $score
+}
+
+function Find-WaitingAgentWindow($target, $windows, [int]$MinScore = 1) {
+    $bestWin = $null
+    $bestScore = 0
+    foreach ($w in $windows) {
+        $wPath = if ($w -is [System.Collections.IDictionary]) { [string]$w['ProcessPath'] } elseif ($w.PSObject.Properties['ProcessPath']) { [string]$w.ProcessPath } else { '' }
+        $score = Get-AgentWindowMatchScore $target.Key $w.ProcessName $w.Title $target.Hint $wPath
+        if ($score -lt $MinScore) { continue }
+        if ($score -gt $bestScore) {
+            $bestScore = $score
+            $bestWin = $w
+        } elseif ($score -eq $bestScore) {
+            # Equally strong candidates cannot be resolved to a specific window.
+            $bestWin = $null
+        }
+    }
+    return @{ Window = $bestWin; Ambiguous = ($bestScore -gt 0 -and -not $bestWin) }
+}
+
+function Invoke-FocusWaitingAgentWindow($statusObj) {
+    $target = Resolve-WaitingAgentTarget $statusObj
+    if (-not $target) { return "未找到对应窗口" }
+
+    $windows = [AgentPetNative]::EnumerateVisibleTopWindows($PID)
+    $choice = Find-WaitingAgentWindow $target $windows
+    $fromHidden = $false
+    if (-not $choice.Ambiguous -and -not $choice.Window) {
+        # Fallback: first check DWM-cloaked visible windows (e.g. Win+D Show Desktop / other virtual desktop,
+        # including Claude Code / Codex CLI terminals), then truly tray-hidden dedicated Agent desktop apps (SW_HIDE).
+        $hiddenWindows = [AgentPetNative]::EnumerateHiddenAppTopWindows($PID)
+        $cloakedVisible = @($hiddenWindows | Where-Object { $_.IsVisible })
+        if ($cloakedVisible.Count -gt 0) {
+            $cloakedChoice = Find-WaitingAgentWindow $target $cloakedVisible
+            if ($cloakedChoice.Ambiguous -or $cloakedChoice.Window) {
+                $choice = $cloakedChoice
+                $fromHidden = $true
+            }
+        }
+        if (-not $choice.Ambiguous -and -not $choice.Window) {
+            $trayHidden = @($hiddenWindows | Where-Object { -not $_.IsVisible })
+            if ($trayHidden.Count -gt 0) {
+                $hiddenChoice = Find-WaitingAgentWindow $target $trayHidden -MinScore 95
+                if ($hiddenChoice.Ambiguous -or $hiddenChoice.Window) {
+                    $choice = $hiddenChoice
+                    $fromHidden = $true
+                }
+            }
+        }
+    }
+    if ($choice.Ambiguous) {
+        Write-PetLog "Focus agent window ambiguous: [$($target.DisplayName)]"
+        return "多个窗口，请手动切换"
+    }
+    $bestWin = $choice.Window
+    if (-not $bestWin) {
+        $visCount = if ($windows) { $windows.Count } else { 0 }
+        $hidCount = if ($hiddenWindows) { $hiddenWindows.Count } else { 0 }
+        Write-PetLog "Focus agent window not found: [$($target.DisplayName)] (visible=$visCount, hiddenOrCloaked=$hidCount)"
+        return "未找到对应窗口"
+    }
+
+    if (-not [AgentPetNative]::FocusWindow($bestWin.Hwnd)) {
+        Write-PetLog "Focus agent window failed foreground check: [$($target.DisplayName)] $($bestWin.ProcessName) - $($bestWin.Title)"
+        return "未能切到前台"
+    }
+    $tag = if ($fromHidden) { "Focused tray-hidden agent window" } else { "Focused agent window" }
+    Write-PetLog "${tag}: [$($target.DisplayName)] $($bestWin.ProcessName) - $($bestWin.Title)"
+    return ""
+}
+
+function Test-VisualElementInside($sourceObj, $ancestorObj) {
+    if (-not $sourceObj -or -not $ancestorObj) { return $false }
+    $cur = $sourceObj
+    $guard = 0
+    while ($null -ne $cur -and $guard -lt 24) {
+        if ([Object]::ReferenceEquals($cur, $ancestorObj)) { return $true }
+        try {
+            if ($cur -is [System.Windows.Media.Visual] -or $cur -is [System.Windows.Media.Media3D.Visual3D]) {
+                $cur = [System.Windows.Media.VisualTreeHelper]::GetParent($cur)
+            } elseif ($cur -is [System.Windows.FrameworkContentElement]) {
+                $cur = $cur.Parent
+            } else {
+                break
+            }
+        } catch {
+            break
+        }
+        $guard++
+    }
+    return $false
+}
+
+# ============================================================================
 # 10. Q-Bounce Squash & Stretch Animation + Low-Latency Audio
 # ============================================================================
 function Start-PetPressSquash {
@@ -6060,17 +7871,34 @@ function Select-WpfMenuChoice($item) {
 }
 
 function Sync-WpfTaskCompleteMenu {
-    if (-not $script:WpfTaskCompleteMenu) { return }
     $enabled = ($Config.TaskCompleteSoundEnabled -ne $false)
     $quiet = [bool]$Config.QuietHoursEnabled
     $start = if ($Config.QuietHoursStart) { [string]$Config.QuietHoursStart } else { "23:00" }
     $end = if ($Config.QuietHoursEnd) { [string]$Config.QuietHoursEnd } else { "08:00" }
-    $script:WpfTaskSoundMenuItem.IsChecked = $enabled
-    if ($script:WpfAgCompleteMenuItem) {
-        $script:WpfAgCompleteMenuItem.IsChecked = [bool]$Config.AntigravityTranscriptCompleteEnabled
+    if ($script:TrayMenu -and $script:TrayMenu.Tag) {
+        $tm = $script:TrayMenu.Tag
+        if ($tm.TaskSound)       { $tm.TaskSound.Checked       = $enabled }
+        if ($tm.AgComplete)      { $tm.AgComplete.Checked      = [bool]$Config.AntigravityTranscriptCompleteEnabled }
+        if ($tm.CodexComplete)   { $tm.CodexComplete.Checked   = ($Config.CodexTaskCompleteEnabled -ne $false) }
+        if ($tm.DshComplete)     { $tm.DshComplete.Checked     = ($Config.DshTaskCompleteEnabled -ne $false) }
+        if ($tm.ClaudeComplete)  { $tm.ClaudeComplete.Checked  = ($Config.ClaudeTaskCompleteEnabled -ne $false) }
+        if ($tm.TaskSourcesMenu) { $tm.TaskSourcesMenu.Enabled = $enabled }
+        if ($tm.MuteHidden)      { $tm.MuteHidden.Enabled      = $enabled }
+        if ($tm.QuietEnable)     { $tm.QuietEnable.Enabled     = $enabled }
+        if ($tm.QuietPresets)    { $tm.QuietPresets.Enabled    = $enabled }
     }
+    if (-not $script:WpfTaskCompleteMenu) { return }
+    $script:WpfTaskSoundMenuItem.IsChecked = $enabled
+    if ($script:WpfTaskSourcesMenu)        { $script:WpfTaskSourcesMenu.IsEnabled        = $enabled }
+    if ($script:WpfAgCompleteMenuItem)     { $script:WpfAgCompleteMenuItem.IsChecked     = [bool]$Config.AntigravityTranscriptCompleteEnabled }
+    if ($script:WpfCodexCompleteMenuItem)  { $script:WpfCodexCompleteMenuItem.IsChecked  = ($Config.CodexTaskCompleteEnabled -ne $false) }
+    if ($script:WpfDshCompleteMenuItem)    { $script:WpfDshCompleteMenuItem.IsChecked    = ($Config.DshTaskCompleteEnabled -ne $false) }
+    if ($script:WpfClaudeCompleteMenuItem) { $script:WpfClaudeCompleteMenuItem.IsChecked = ($Config.ClaudeTaskCompleteEnabled -ne $false) }
     $script:WpfMuteHiddenMenuItem.IsChecked = ($Config.MuteTaskSoundWhenHidden -ne $false)
+    $script:WpfMuteHiddenMenuItem.IsEnabled = $enabled
     $script:WpfQuietToggleMenuItem.IsChecked = $quiet
+    $script:WpfQuietToggleMenuItem.IsEnabled = $enabled
+    if ($script:WpfQuietPresetsMenu) { $script:WpfQuietPresetsMenu.IsEnabled = $enabled }
     $script:WpfTaskCompleteMenu.Header = if (-not $enabled) {
         "任务完成提醒（已关闭）"
     } elseif ($quiet -and (Test-InQuietHours ([datetime]::Now) $start $end)) {
@@ -6173,19 +8001,29 @@ function Build-ContextMenu {
     [void]$cm.Items.Add($miPoseHeader)
     [void]$cm.Items.Add((New-Object System.Windows.Controls.Separator))
 
-    # 2. Quick Actions
+    # 2. Quick Actions (visibility dynamically follows Tray -> 额度显示 toggles)
     $miShowQuota = New-Object System.Windows.Controls.MenuItem
-    $miShowQuota.Header = "查看并刷新 Codex 额度"
+    $miShowQuota.Header = "Codex 额度"
     $miShowQuota.Add_Click({
         Start-UserBubbleInspection "quota"
     })
+    $script:WpfShowQuotaItem = $miShowQuota
     [void]$cm.Items.Add($miShowQuota)
 
+    $miShowClaudeQuota = New-Object System.Windows.Controls.MenuItem
+    $miShowClaudeQuota.Header = "Claude 额度"
+    $miShowClaudeQuota.Add_Click({
+        Start-UserBubbleInspection "claude"
+    })
+    $script:WpfShowClaudeQuotaItem = $miShowClaudeQuota
+    [void]$cm.Items.Add($miShowClaudeQuota)
+
     $miShowDeepSeek = New-Object System.Windows.Controls.MenuItem
-    $miShowDeepSeek.Header = "查看并刷新 DeepSeek 余额"
+    $miShowDeepSeek.Header = "DeepSeek 余额"
     $miShowDeepSeek.Add_Click({
         Start-UserBubbleInspection "deepseek"
     })
+    $script:WpfShowDeepSeekItem = $miShowDeepSeek
     [void]$cm.Items.Add($miShowDeepSeek)
 
     $miSayQuote = New-Object System.Windows.Controls.MenuItem
@@ -6204,6 +8042,7 @@ function Build-ContextMenu {
     $miBubbleDefault.Visibility = if ($script:NotifyIcon) { 'Collapsed' } else { 'Visible' }
     foreach ($mOpt in @(
         @{ Key="quota"; Label="Codex 剩余额度" },
+        @{ Key="claude"; Label="Claude 订阅额度" },
         @{ Key="deepseek"; Label="DeepSeek 官方余额" },
         @{ Key="quote"; Label="角色闲聊语录" }
     )) {
@@ -6220,6 +8059,8 @@ function Build-ContextMenu {
                 Set-ActiveBubblePanel $Config.BubbleMode
                 if ($Config.BubbleMode -eq "quote") {
                     Set-QuoteDisplayText (Get-RandomCharacterQuote $Config.Character) -Animate
+                } elseif ($Config.BubbleMode -eq "claude") {
+                    Request-ClaudeQuotaRefresh
                 } elseif ($Config.BubbleMode -eq "deepseek") {
                     Request-BalanceRefresh
                 } else {
@@ -6459,8 +8300,12 @@ function Build-ContextMenu {
     [void]$miTaskCompleteMenu.Items.Add($miTaskCompleteToggle)
     [void]$miTaskCompleteMenu.Items.Add((New-Object System.Windows.Controls.Separator))
 
+    $miTaskSources = New-Object System.Windows.Controls.MenuItem
+    $miTaskSources.Header = "提醒来源"
+    $script:WpfTaskSourcesMenu = $miTaskSources
+
     $miAgComplete = New-Object System.Windows.Controls.MenuItem
-    $miAgComplete.Header = "Antigravity 完成提示音"
+    $miAgComplete.Header = "Antigravity"
     $miAgComplete.IsCheckable = $true
     $script:WpfAgCompleteMenuItem = $miAgComplete
     $miAgComplete.Add_Click({
@@ -6468,7 +8313,42 @@ function Build-ContextMenu {
         Save-Config
         Sync-WpfTaskCompleteMenu
     })
-    [void]$miTaskCompleteMenu.Items.Add($miAgComplete)
+    [void]$miTaskSources.Items.Add($miAgComplete)
+
+    $miCodexComplete = New-Object System.Windows.Controls.MenuItem
+    $miCodexComplete.Header = "Codex"
+    $miCodexComplete.IsCheckable = $true
+    $script:WpfCodexCompleteMenuItem = $miCodexComplete
+    $miCodexComplete.Add_Click({
+        $Config.CodexTaskCompleteEnabled = -not ($Config.CodexTaskCompleteEnabled -ne $false)
+        Save-Config
+        Sync-WpfTaskCompleteMenu
+    })
+    [void]$miTaskSources.Items.Add($miCodexComplete)
+
+    $miDshComplete = New-Object System.Windows.Controls.MenuItem
+    $miDshComplete.Header = "DSH"
+    $miDshComplete.IsCheckable = $true
+    $script:WpfDshCompleteMenuItem = $miDshComplete
+    $miDshComplete.Add_Click({
+        $Config.DshTaskCompleteEnabled = -not ($Config.DshTaskCompleteEnabled -ne $false)
+        Save-Config
+        Sync-WpfTaskCompleteMenu
+    })
+    [void]$miTaskSources.Items.Add($miDshComplete)
+
+    $miClaudeComplete = New-Object System.Windows.Controls.MenuItem
+    $miClaudeComplete.Header = "Claude Code"
+    $miClaudeComplete.IsCheckable = $true
+    $script:WpfClaudeCompleteMenuItem = $miClaudeComplete
+    $miClaudeComplete.Add_Click({
+        $Config.ClaudeTaskCompleteEnabled = -not ($Config.ClaudeTaskCompleteEnabled -ne $false)
+        Save-Config
+        Sync-WpfTaskCompleteMenu
+    })
+    [void]$miTaskSources.Items.Add($miClaudeComplete)
+
+    [void]$miTaskCompleteMenu.Items.Add($miTaskSources)
 
     $miMuteHidden = New-Object System.Windows.Controls.MenuItem
     $miMuteHidden.Header = "隐藏气泡/桌宠时关闭铃声"
@@ -6640,6 +8520,7 @@ function Build-ContextMenu {
         if ($script:WpfViewTaskDetailMenuItem) {
             $script:WpfViewTaskDetailMenuItem.Visibility = if (Test-TaskDetailAvailable) { 'Visible' } else { 'Collapsed' }
         }
+        Sync-QuotaDisplayMenus
         Sync-WpfTaskCompleteMenu
         Sync-CharacterMenuChecks
     })
@@ -6677,6 +8558,7 @@ function Build-ContextMenu {
         @{ Item = $miCharHeader; Data = 'M 10,2 A 3.2,3.2 0 1 1 9.99,2 M 3,17 C 3,10 17,10 17,17' }
         @{ Item = $miPoseHeader; Data = 'M 8,2 Q 9,7 14,8 Q 9,9 8,14 Q 7,9 2,8 Q 7,7 8,2 M 15,11 V 17 M 12,14 H 18' }
         @{ Item = $miShowQuota; Data = 'M 3,15 A 8,8 0 1 1 17,15 H 3 M 9,12 L 13,8' }
+        @{ Item = $miShowClaudeQuota; Data = 'M 10,3 A 7,7 0 1 1 9.99,3 M 10,6.5 A 3.5,3.5 0 1 1 9.99,6.5' }
         @{ Item = $miShowDeepSeek; Data = 'M 16,6 H 4 Q 2,6 2,8 V 15 Q 2,17 4,17 H 16 Q 18,17 18,15 V 8 Q 18,6 16,6 M 3,6 L 14,3 Q 16,3 16,6 M 18,10 H 13 A 1.5,1.5 0 0 0 13,13 H 18' }
         @{ Item = $miSayQuote; Data = 'M 5,14 L 3,17 V 12 A 7,7 0 1 1 9,16 Q 7,16 5,14 Z M 6,9 H 14 M 6,12 H 11' }
         @{ Item = $miBubbleDefault; Data = 'M 5,15 L 3,17 V 12 A 7,7 0 1 1 9,16 Q 7,16 5,15 Z M 6,9 H 13 M 8,7 V 11' }
@@ -6704,11 +8586,12 @@ function Build-ContextMenu {
         $row.Item.Icon = $icon
         $row.Item.MinHeight = 32
     }
-    foreach ($item in @($miShowQuota, $miShowDeepSeek, $miSayQuote)) {
+    foreach ($item in @($miShowQuota, $miShowClaudeQuota, $miShowDeepSeek, $miSayQuote)) {
         $item.SetResourceReference([System.Windows.Controls.Control]::BackgroundProperty, 'MenuQuickBrush')
     }
 
     $Window.ContextMenu = $cm
+    Sync-QuotaDisplayMenus
 }
 
 $PetImage.Add_MouseRightButtonUp({
@@ -6802,7 +8685,7 @@ $PetImage.Add_MouseLeftButtonUp({
         Trigger-PetBounce
         Play-ReleaseSound
         $script:happyUntil = [DateTime]::UtcNow.AddSeconds(1.8)
-        $defMode = if ($Config.BubbleMode -in @("quota","deepseek","quote")) { $Config.BubbleMode } else { "quota" }
+        $defMode = if ($Config.BubbleMode -in @("quota","claude","deepseek","quote")) { $Config.BubbleMode } else { "quota" }
         if ($script:agentBusy -and $script:lastAgentState -in @("waiting", "approval")) {
             Set-ActiveBubblePanel "work"
             Show-Bubble 0
@@ -6811,6 +8694,8 @@ $PetImage.Add_MouseLeftButtonUp({
             $script:userInspectUntil = [DateTime]::UtcNow.AddSeconds(8.0)
             if ($defMode -eq "quote") {
                 Set-QuoteDisplayText (Get-RandomCharacterQuote $Config.Character) -Animate
+            } elseif ($defMode -eq "claude") {
+                Request-ClaudeQuotaRefresh
             } elseif ($defMode -eq "deepseek") {
                 Request-BalanceRefresh
             } else {
@@ -6823,6 +8708,8 @@ $PetImage.Add_MouseLeftButtonUp({
             if (-not $script:isBubbleOpen) {
                 if ($defMode -eq "quote") {
                     Set-QuoteDisplayText (Get-RandomCharacterQuote $Config.Character) -Animate
+                } elseif ($defMode -eq "claude") {
+                    Request-ClaudeQuotaRefresh
                 } elseif ($defMode -eq "deepseek") {
                     Request-BalanceRefresh
                 } else {
@@ -6846,13 +8733,36 @@ $PetImage.Add_LostMouseCapture({
     }
 })
 
-# Clicking speech bubble blank area cycles: quota -> deepseek -> quote -> quota without modifying $Config.BubbleMode
+# Clicking speech bubble blank area cycles enabled panels without modifying $Config.BubbleMode
 $Bubble.Add_MouseLeftButtonUp({
     param($s, $e)
+    if ($script:currentBubblePanel -eq "work" -and $script:isBubbleOpen -and
+        $Config.ClickBubbleOpensAgent -ne $false -and $script:lastAgentState -in @("waiting", "approval", "success", "done") -and
+        $script:lastWorkStatusObj.completion.outcome -notin @("aborted", "failed")) {
+        if ($WorkDetailButton -and (Test-VisualElementInside $e.OriginalSource $WorkDetailButton)) { return }
+        $now = [DateTime]::UtcNow
+        $script:lastInteractTime = $now
+        $status = $script:lastWorkStatusObj
+        $feedback = Invoke-FocusWaitingAgentWindow $status
+        if ($feedback) {
+            $script:workFocusFeedbackKey = Get-WaitingBubbleFeedbackKey $status
+            $script:workFocusFeedbackUntil = $now.AddSeconds(3)
+        } else {
+            $script:workFocusFeedbackUntil = $null
+            Trigger-PetBounce
+            Play-ReleaseSound
+        }
+        Set-BubbleFeedbackText $WorkFocusFeedbackText $WorkTask $feedback
+        $e.Handled = $true
+        return
+    }
     # Only background surfaces cycle panels. Text and button templates are separate targets.
     if ($e.OriginalSource -notin @($Bubble, $BubbleBorder, $QuoteCloudHost, $QuoteCloudPath, $QuotePanel,
                                    $WorkBodyArea, $DeepSeekHeaderBanner,
-                                   $DeepSeekBodyHost, $DeepSeekFrostedCard, $Tail, $TailNear)) {
+                                   $DeepSeekBodyHost, $DeepSeekFrostedCard,
+                                   $ClaudeQuotaPanel, $ClaudeQuotaHeaderBanner, $ClaudeQuotaHeaderGrid,
+                                   $ClaudeQuotaBodyHost, $ClaudeDualView, $ClaudeWeeklyView, $ClaudeEmptyView,
+                                   $ClaudeQuotaFooter, $Tail, $TailNear)) {
         return
     }
     $script:lastInteractTime = [DateTime]::UtcNow
@@ -6862,15 +8772,9 @@ $Bubble.Add_MouseLeftButtonUp({
     Play-ReleaseSound
 
     $cur = if ($script:currentBubblePanel) { $script:currentBubblePanel } else { "quota" }
-    $nextMode = if ($cur -eq "quota") {
-        "deepseek"
-    } elseif ($cur -eq "deepseek") {
-        "quote"
-    } else {
-        "quota"
-    }
+    $nextMode = Get-NextBubbleCycleMode $cur
 
-    if (($script:agentBusy -or $script:userInspectPanel) -and $nextMode -in @("quota", "deepseek")) {
+    if (($script:agentBusy -or $script:userInspectPanel) -and $nextMode -in @("quota", "claude", "deepseek")) {
         Start-UserBubbleInspection $nextMode
         $e.Handled = $true
         return
@@ -6883,6 +8787,8 @@ $Bubble.Add_MouseLeftButtonUp({
     $script:manualBubbleHidden = $false
     if ($nextMode -eq "deepseek") {
         Request-BalanceRefresh
+    } elseif ($nextMode -eq "claude") {
+        Request-ClaudeQuotaRefresh
     } else {
         Request-QuotaRefresh
     }
@@ -6921,6 +8827,14 @@ if ($RefreshQuotaBtn) {
         Start-UserBubbleInspection "quota"
     })
 }
+if ($RefreshClaudeQuotaBtn) {
+    $RefreshClaudeQuotaBtn.Add_Click({
+        param($s, $e)
+        $e.Handled = $true
+        Start-UserBubbleInspection "claude"
+    })
+}
+
 
 # ============================================================================
 # 14. Background Node.js Agent & Quota Monitor Integration
@@ -7096,6 +9010,16 @@ function Reset-TaskCompletionTracker([string]$reason = 'Reset') {
 function Test-IsValidTaskCompletionCandidate($comp) {
     if ($null -eq $comp) { return $false }
     if ([string]$comp.outcome -ne 'completed') { return $false }
+    $srcLow = if ($comp.source) { ([string]$comp.source).Trim().ToLowerInvariant() } else { "" }
+    if ($srcLow -match 'antigravity|agy') {
+        if (-not [bool]$Config.AntigravityTranscriptCompleteEnabled) { return $false }
+    } elseif ($srcLow -match 'codex') {
+        if ($Config.CodexTaskCompleteEnabled -eq $false) { return $false }
+    } elseif ($srcLow -match 'dsh|deepseek') {
+        if ($Config.DshTaskCompleteEnabled -eq $false) { return $false }
+    } elseif ($srcLow -match 'claude') {
+        if ($Config.ClaudeTaskCompleteEnabled -eq $false) { return $false }
+    }
     if ([bool]$comp.strictTurnEnd) { return $true }
     if ([bool]$Config.AntigravityTranscriptCompleteEnabled -and [bool]$comp.eligibleForAntigravityFinalReply) {
         return $true
@@ -7120,7 +9044,7 @@ function Get-NormalizedSessionSnapshots($stObj) {
         return ,$list.ToArray()
     }
     if ($stObj.agents) {
-        foreach ($propName in @("antigravity", "dsh", "codex")) {
+        foreach ($propName in @("antigravity", "dsh", "codex", "claude")) {
             $sub = $stObj.agents.$propName
             if (-not $sub) { continue }
             if ($sub.sessions -and @($sub.sessions).Count -gt 0) {
@@ -7375,6 +9299,7 @@ function Update-TaskCompletionTracker($stObj, [long]$nowMs, [DateTime]$utcNow) {
                     Status                = 'completed'
                     LastState             = $sState
                     CompletionEventId     = $compEventId
+                    CompletionCandidate   = $comp
                     CompletionEventAtMs   = $effCompAt
                     EligibleAg            = ([bool]$comp.eligibleForAntigravityFinalReply -and -not [bool]$comp.strictTurnEnd)
                     TerminalSeq           = $seq
@@ -7512,11 +9437,19 @@ function Try-SettleTaskCompleteSound([DateTime]$utcNow, [datetime]$localNow) {
     }
 
     $idsToConsume = @($script:pendingCompletionEventIds)
+    $hasEnabledCompletion = $false
+    foreach ($entry in $script:activeWorkCohort.Values) {
+        if ($entry.Status -eq 'completed' -and $entry.CompletionEventId -in $idsToConsume -and (Test-IsValidTaskCompletionCandidate $entry.CompletionCandidate)) {
+            $hasEnabledCompletion = $true
+            break
+        }
+    }
     foreach ($cid in $idsToConsume) {
         Register-ConsumedCompletionId ([string]$cid)
     }
     Reset-TaskCompletionTracker "Settled"
 
+    if (-not $hasEnabledCompletion) { return $false }
     if (Test-ShouldMuteTaskCompleteSound $localNow) {
         Write-PetLog "Task completion chime suppressed by mute policy."
         return $false
@@ -7534,7 +9467,8 @@ function Invoke-AgentMonitorTickTail([DateTime]$utcNow, [datetime]$localNow) {
 
     if ((-not $monitorJustStarted) -and ($monitorDead -or ($script:agentBusy -and ($stAgeSec -gt $timeoutLimit)))) {
         Reset-TaskCompletionTracker "Watchdog"
-        if ($script:agentBusy) {
+        if ($script:agentBusy -or $script:soloCompletionUntil) {
+            $script:soloCompletionUntil = $null
             Set-WaitingWindowAttention $false
             $script:agentBusy = $false
             $script:lastWorkStatusObj = $null
@@ -7555,11 +9489,37 @@ function Invoke-AgentMonitorTickTail([DateTime]$utcNow, [datetime]$localNow) {
     $pauseUntil = if ($null -ne $Config.PauseMonitorUntil) { [long]$Config.PauseMonitorUntil } else { 0 }
     if ($pauseUntil -gt $nowMs) {
         Reset-TaskCompletionTracker "Paused"
+        if ($script:soloCompletionUntil -and -not $script:agentBusy) { Hide-Bubble }
     }
 
     return [bool](Try-SettleTaskCompleteSound $utcNow $localNow)
 }
 # --- END TASK COMPLETE TRACKER STATE MACHINE ---
+
+function Get-SoloCompletionDeadline($status, [DateTime]$utcNow) {
+    if ($status.state -notin @('success', 'done') -or -not $status.source -or
+        $status.completion.outcome -in @('aborted', 'failed') -or
+        $status.activeCount -gt 0 -or $status.totalActiveSessions -gt 0 -or
+        $status.sessionCount -gt 1 -or $script:activeWorkCohort.Count -gt 1) { return }
+
+    $sessions = @((Get-NormalizedSessionSnapshots $status) | Where-Object { $_.state -and $_.state -ne 'idle' })
+    if ($sessions.Count -ne 1 -or $sessions[0].state -notin @('success', 'done') -or
+        $sessions[0].sessionCount -gt 1) { return }
+
+    $previous = $script:lastWorkStatusObj
+    if ($previous -and $previous.state -in @('success', 'done') -and
+        $previous.source -eq $status.source -and $previous.rawId -eq $status.rawId -and
+        $previous.completion.eventId -eq $status.completion.eventId) {
+        return $script:soloCompletionUntil
+    }
+    # Use the event time when present. A monitor heartbeat must not restart the hold.
+    $eventMs = if ($status.completion.eventAt) { $status.completion.eventAt } else { $sessions[0].at }
+    $completedAt = $utcNow
+    if ($eventMs -gt 0 -and $eventMs -le ([DateTimeOffset]$utcNow).ToUnixTimeMilliseconds()) {
+        $completedAt = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$eventMs).UtcDateTime
+    }
+    return $completedAt.AddSeconds(15)
+}
 
 function Apply-AgentStatus($stObj, [DateTime]$UtcNow = [DateTime]::UtcNow) {
     if (-not $stObj) { return }
@@ -7572,7 +9532,8 @@ function Apply-AgentStatus($stObj, [DateTime]$UtcNow = [DateTime]::UtcNow) {
         $script:LastDetailContentKey = $null
         $script:LastDetailMetaKey = $null
         Close-HoverDetailCard
-        if ($script:agentBusy) {
+        if ($script:agentBusy -or $script:soloCompletionUntil) {
+            $script:soloCompletionUntil = $null
             $script:agentBusy = $false
             $script:lastAgentState = $null
             $script:waitingLastAlert = $null
@@ -7588,11 +9549,22 @@ function Apply-AgentStatus($stObj, [DateTime]$UtcNow = [DateTime]::UtcNow) {
     if (-not $state -or $state -eq "idle") {
         Update-TaskCompletionTracker $stObj $nowMs $UtcNow
         Set-WaitingWindowAttention $false
+        if ($script:soloCompletionUntil -gt $UtcNow -and $script:currentBubblePanel -eq 'work' -and
+            $script:isBubbleOpen -and -not $script:trayWindowHidden -and -not $script:manualBubbleHidden) {
+            if ($script:agentBusy) {
+                # The monitor is idle. Keep only the already displayed card and its click target.
+                $script:agentBusy = $false
+                $script:lastInteractTime = $UtcNow
+                $script:bubbleCloseTime = $script:soloCompletionUntil
+            }
+            return
+        }
         $script:lastWorkStatusObj = $null
         $script:LastDetailContentKey = $null
         $script:LastDetailMetaKey = $null
         Close-HoverDetailCard
-        if ($script:agentBusy) {
+        if ($script:agentBusy -or $script:soloCompletionUntil) {
+            $script:soloCompletionUntil = $null
             $script:agentBusy = $false
             $script:lastInteractTime = $UtcNow
             $script:lastAgentState = $null
@@ -7618,7 +9590,8 @@ function Apply-AgentStatus($stObj, [DateTime]$UtcNow = [DateTime]::UtcNow) {
         $script:LastDetailContentKey = $null
         $script:LastDetailMetaKey = $null
         Close-HoverDetailCard
-        if ($script:agentBusy) {
+        if ($script:agentBusy -or $script:soloCompletionUntil) {
+            $script:soloCompletionUntil = $null
             $script:agentBusy = $false
             $script:lastInteractTime = $UtcNow
             $script:lastAgentState = $null
@@ -7632,6 +9605,7 @@ function Apply-AgentStatus($stObj, [DateTime]$UtcNow = [DateTime]::UtcNow) {
         return
     }
 
+    $script:soloCompletionUntil = Get-SoloCompletionDeadline $stObj $UtcNow
     Update-TaskCompletionTracker $stObj $nowMs $UtcNow
     $script:lastWorkStatusObj = $stObj
     if ($script:detailPinned -and -not (Test-TaskDetailAvailable)) {
@@ -7692,7 +9666,7 @@ function Apply-AgentStatus($stObj, [DateTime]$UtcNow = [DateTime]::UtcNow) {
     $otherActiveStyles = @()
     if ($stObj.agents) {
         $activeWorkStates = @("working", "thinking", "waiting", "approval", "stalled")
-        foreach ($k in @("antigravity", "codex", "dsh")) {
+        foreach ($k in @("antigravity", "codex", "dsh", "claude")) {
             if ($k -eq $agentKey) { continue }
             $sub = $stObj.agents.$k
             if ($sub -and $sub.state -and ($activeWorkStates -contains [string]$sub.state)) {
@@ -7831,6 +9805,30 @@ function Poll-AgentMonitor {
             }
         } catch {
             Log-Throttled "QuotaRead" "Failed to parse runtime-quota.json: $($_.Exception.Message)"
+        }
+    }
+
+    # 1.5 Watch runtime-claude-quota.json file modification
+    if ($RuntimeClaudeQuotaPath -and (Test-Path $RuntimeClaudeQuotaPath)) {
+        try {
+            $item = Get-Item $RuntimeClaudeQuotaPath -ErrorAction SilentlyContinue
+            if ($item -and $item.LastWriteTimeUtc -ne $script:lastClaudeQuotaMtime) {
+                $raw = Get-Content $RuntimeClaudeQuotaPath -Raw -Encoding UTF8 -ErrorAction Stop
+                $cq = $raw | ConvertFrom-Json -ErrorAction Stop
+                if ($cq) {
+                    $script:lastClaudeQuotaMtime = $item.LastWriteTimeUtc
+                    Apply-ClaudeQuotaObject $cq
+                }
+            }
+        } catch {
+            Log-Throttled "ClaudeQuotaRead" "Failed to parse runtime-claude-quota.json: $($_.Exception.Message)"
+        }
+    }
+    if ($script:claudeQuotaRequestTimeout -and ([DateTime]::UtcNow -ge $script:claudeQuotaRequestTimeout)) {
+        $script:claudeQuotaRequestTimeout = $null
+        Set-RefreshButtonBusy $RefreshClaudeQuotaBtn $false
+        if ($ClaudeUpdatedText -and $ClaudeUpdatedText.Text -eq "刷新中...") {
+            $ClaudeUpdatedText.Text = if ($script:lastClaudeQuotaObj -and $script:lastClaudeQuotaObj.ok) { Format-ClaudeQuotaUpdatedLabel $script:lastClaudeQuotaObj } else { "" }
         }
     }
 
@@ -8055,6 +10053,9 @@ $Timer.Add_Tick({
 
     # 1. Poll agent-monitor.mjs stdout & runtime-status.json
     Poll-AgentMonitor
+    if ($script:workFocusFeedbackUntil -or $script:claudeRetryFeedbackUntil) {
+        Update-BubbleActionFeedback $now
+    }
     Update-TrayTooltip
 
     # 1.5 Watchdog fallback, PauseMonitorUntil check, and delayed task-completion chime settlement

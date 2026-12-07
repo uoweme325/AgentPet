@@ -21,10 +21,16 @@
     "QuietHoursStart": "23:00",
     "QuietHoursEnd": "08:00",
     "AntigravityTranscriptCompleteEnabled": true,
+    "CodexTaskCompleteEnabled": true,
+    "DshTaskCompleteEnabled": true,
+    "ClaudeTaskCompleteEnabled": true,
+    "CodexQuotaEnabled": true,
+    "ClaudeQuotaEnabled": true,
     "DeepSeekBalanceEnabled": true,
     "LowBalanceAlertEnabled": true,
     "LowBalanceCnyThreshold": 5,
     "DshPort": 0,
     "DshBaseUrl": "",
+    "ClickBubbleOpensAgent": true,
     "HoverDetailsEnabled": false
 }

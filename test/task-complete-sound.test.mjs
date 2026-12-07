@@ -1133,6 +1133,27 @@ Update-TaskCompletionTracker ([pscustomobject]@{ state='success'; at=$t0Ms+5200;
 [void](Invoke-AgentMonitorTickTail ($t0.AddSeconds(7.5)) $dayLocal)
 if ($script:playedCalls.Count -ne 1) { throw "P8b failed: repeat poll must not replay chime, got $($script:playedCalls.Count)" }
 
+# A source turned off during the settle delay stays silent. Other sources can still chime.
+foreach ($includeCodex in @($false, $true)) {
+    Reset-TestClock $t0
+    $Config.ClaudeTaskCompleteEnabled = $true
+    $doneAt = $t0Ms + 1000
+    $claudeDone = Make-Comp 'Claude Code' 'quiet.jsonl' 'cc-turn:1' 'completed' $true $doneAt ($t0Ms + 100)
+    $doneSnapshots = @((Make-Snap 'Claude Code' 'quiet.jsonl' 'success' $doneAt $claudeDone))
+    if ($includeCodex) {
+        $codexDone = Make-Comp 'Codex' 'audible.jsonl' 'id:1' 'completed' $true $doneAt ($t0Ms + 100)
+        $doneSnapshots += (Make-Snap 'Codex' 'audible.jsonl' 'success' $doneAt $codexDone)
+    }
+    Update-TaskCompletionTracker ([pscustomobject]@{ state='success'; at=$doneAt; sessionSnapshots=$doneSnapshots }) $doneAt ($t0.AddSeconds(1))
+    if ($null -eq $script:pendingTaskCompleteDueUtc) { throw 'Source toggle: completion must be queued first' }
+    $Config.ClaudeTaskCompleteEnabled = $false
+    [void](Try-SettleTaskCompleteSound ($t0.AddSeconds(3.1)) $dayLocal)
+    $expectedChimes = [int]$includeCodex
+    if ($script:playedCalls.Count -ne $expectedChimes -or -not (Test-IsCompletionConsumed $claudeDone.eventId)) {
+        throw "Source toggle: expected $expectedChimes chime(s) and consumed Claude event, got $($script:playedCalls.Count) chime(s)"
+    }
+}
+
 # --- P9: Play-PressSound / Play-ReleaseSound mutually stop each other on rapid double-click ---
 Invoke-Expression (Extract-FunctionDef 'Play-PressSound')
 Invoke-Expression (Extract-FunctionDef 'Play-ReleaseSound')

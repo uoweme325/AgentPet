@@ -9,6 +9,8 @@ const execFileAsync = promisify(execFile);
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { ClaudeQuotaPoller } from './claude-quota.mjs';
+import { ClaudeSessionMonitor } from './claude-session.mjs';
 
 const require = createRequire(import.meta.url);
 let DatabaseSync = null;
@@ -772,6 +774,8 @@ function flushPendingWrites(now = Date.now()) {
 function dispatchRuntimeWrite(baseDir, data) {
   if (data.type === 'quota') {
     return writeJsonWithRetry(path.join(baseDir, 'runtime-quota.json'), data);
+  } else if (data.type === 'claude_quota') {
+    return writeJsonWithRetry(path.join(baseDir, 'runtime-claude-quota.json'), data);
   } else if (data.type === 'balance') {
     return writeJsonWithRetry(path.join(baseDir, 'runtime-balance.json'), data);
   } else {
@@ -1035,7 +1039,7 @@ function queryCodexRateLimits(cliPath, timeoutMs = 12000) {
     send({
       id: 1,
       method: 'initialize',
-      params: { clientInfo: { name: 'agent_pet', title: 'AgentPet', version: '1.7.0' } }
+      params: { clientInfo: { name: 'agent_pet', title: 'AgentPet', version: '2.0.0' } }
     });
   });
 }
@@ -1242,6 +1246,7 @@ function isStateFresh(state, now) {
   if (!state || !state.state) return false;
   const age = now - (state.at || 0);
   if (state.source === 'DSH' && age < -DSH_APPROVAL_FUTURE_TOLERANCE_MS) return false;
+  if (state.source === 'Claude Code' && age < 0) return false;
   if (state.source === 'DSH' && state.state === 'approval') return isDshApprovalFresh(state.at, now);
   if (state.kind === 'handoff') return age < HANDOFF_MAX_AGE_MS;
   if (isHeldState(state)) return age < WAITING_MAX_AGE_MS;
@@ -1513,6 +1518,7 @@ class AgentMonitor {
     this.lastSource = null;
     this.lastQuotaAt = 0;
     this.quotaBusy = false;
+    this.lastCodexQuotaEnabled = undefined;
     this.lastFlagMtime = 0;
     this.parentPid = options.parentPid || null;
     const rawStall = options.stallSeconds != null ? Number(options.stallSeconds) : 45;
@@ -1550,8 +1556,10 @@ class AgentMonitor {
     this.paths = {
       appDir,
       refreshFlag: path.join(appDir, 'refresh-quota.flag'),
+      refreshClaudeQuotaFlag: path.join(appDir, 'refresh-claude-quota.flag'),
       refreshBalanceFlag: path.join(appDir, 'refresh-balance.flag'),
       balanceFile: path.join(appDir, 'runtime-balance.json'),
+      claudeQuotaFile: path.join(appDir, 'runtime-claude-quota.json'),
       antigravity: path.join(home, '.gemini', 'antigravity', 'brain'),
       antigravityDb: path.join(home, '.gemini', 'antigravity', 'conversations'),
       codex: process.env.CODEX_HOME || path.join(home, '.codex'),
@@ -1573,6 +1581,17 @@ class AgentMonitor {
     this.cachedDshPort = null;
     this.lastDshPortCheck = 0;
     this.activeHostSignature = null;
+    this.lastFlagClaudeQuotaMtime = 0;
+    this.claudeQuotaPoller = new ClaudeQuotaPoller({
+      onChange: (payload) => {
+        if (!this.stopped) this.onChange(payload);
+      },
+      logError: (msg) => writeErrorLog(msg)
+    });
+    this.claudeSessionMonitor = new ClaudeSessionMonitor({
+      stallEnabled: this.stallEnabled,
+      stallMs: this.stallMs
+    });
   }
 
   readPetConfig() {
@@ -1827,7 +1846,10 @@ class AgentMonitor {
     if (this.timer) return;
     this.stopped = false;
     this.scan();
-    this.pollQuota(true);
+    if (this.readPetConfig().CodexQuotaEnabled !== false) {
+      this.pollQuota(true);
+    }
+    this.checkClaudeQuotaTrigger(true);
     this.pollBalance(true);
     if (this.parentPid) {
       this.startParentWatchdog(this.parentPid);
@@ -1837,6 +1859,7 @@ class AgentMonitor {
       flushPendingWrites(Date.now());
       this.scan();
       this.checkQuotaTrigger();
+      this.checkClaudeQuotaTrigger(false);
       this.checkBalanceTrigger();
     }, SCAN_MS);
   }
@@ -1855,6 +1878,25 @@ class AgentMonitor {
     }
   }
 
+
+  checkClaudeQuotaTrigger(initialForce = false) {
+    const config = this.readPetConfig();
+    const claudeEnabled = (config.ClaudeQuotaEnabled !== false);
+    let force = Boolean(initialForce);
+    try {
+      if (fs.existsSync(this.paths.refreshClaudeQuotaFlag)) {
+        const st = fs.statSync(this.paths.refreshClaudeQuotaFlag);
+        if (st.mtimeMs > this.lastFlagClaudeQuotaMtime) {
+          this.lastFlagClaudeQuotaMtime = st.mtimeMs;
+          force = true;
+        }
+        try { fs.unlinkSync(this.paths.refreshClaudeQuotaFlag); } catch {}
+      }
+    } catch {}
+    if (this.claudeQuotaPoller) {
+      this.claudeQuotaPoller.checkTrigger({ enabled: claudeEnabled, force });
+    }
+  }
 
   checkBalanceTrigger() {
     const config = this.readPetConfig();
@@ -2384,6 +2426,10 @@ class AgentMonitor {
 
   checkQuotaTrigger() {
     const now = Date.now();
+    const codexEnabled = (this.readPetConfig().CodexQuotaEnabled !== false);
+    const enabledChanged = this.lastCodexQuotaEnabled !== undefined && this.lastCodexQuotaEnabled !== codexEnabled;
+    this.lastCodexQuotaEnabled = codexEnabled;
+
     let force = false;
     try {
       if (fs.existsSync(this.paths.refreshFlag)) {
@@ -2395,6 +2441,9 @@ class AgentMonitor {
         try { fs.unlinkSync(this.paths.refreshFlag); } catch {}
       }
     } catch {}
+
+    if (!codexEnabled) return;
+    if (enabledChanged) force = true;
 
     if (force || now - this.lastQuotaAt >= QUOTA_POLL_MS) {
       this.pollQuota(force);
@@ -2548,19 +2597,24 @@ class AgentMonitor {
     const codex = normalizeAgent(this.checkCodex(now));
     if (codex) best = this.selectBest(best, codex, now);
 
+    // 4. Check Claude Code
+    const claude = normalizeAgent(this.checkClaudeCode(now));
+    if (claude) best = this.selectBest(best, claude, now);
+
     const allAgents = {
       antigravity: ag,
       dsh: dsh,
-      codex: codex
+      codex: codex,
+      claude: claude
     };
     // P2-1: activeCount only counts active working states (working, thinking, waiting, approval)
     const ACTIVE_WORK_STATES = new Set(['working', 'thinking', 'waiting', 'approval', 'stalled']);
-    const activeCount = [allAgents.antigravity, allAgents.dsh, allAgents.codex].filter(
+    const activeCount = [allAgents.antigravity, allAgents.dsh, allAgents.codex, allAgents.claude].filter(
       a => Boolean(a && a.state && ACTIVE_WORK_STATES.has(a.state))
     ).length;
 
     const snapshotMap = new Map();
-    for (const agItem of [allAgents.antigravity, allAgents.dsh, allAgents.codex]) {
+    for (const agItem of [allAgents.antigravity, allAgents.dsh, allAgents.codex, allAgents.claude]) {
       if (!agItem) continue;
       const list = (Array.isArray(agItem.sessions) && agItem.sessions.length > 0)
         ? agItem.sessions
@@ -2627,7 +2681,8 @@ class AgentMonitor {
       agents: {
         antigravity: agentSnapshot(allAgents.antigravity),
         dsh: agentSnapshot(allAgents.dsh),
-        codex: agentSnapshot(allAgents.codex)
+        codex: agentSnapshot(allAgents.codex),
+        claude: agentSnapshot(allAgents.claude)
       }
     }) : '';
 
@@ -2674,6 +2729,10 @@ class AgentMonitor {
         this.pollQuota(false);
       }
     }
+  }
+
+  checkClaudeCode(now = Date.now()) {
+    return this.claudeSessionMonitor ? this.claudeSessionMonitor.check(now) : null;
   }
 
   selectBest(current, candidate, now) {

@@ -2,7 +2,7 @@
 
 把 Agent 的工作状态带到桌面上，让等待 Agent 工作的时间少一些无聊。
 
-AgentPet 是一款 Windows 桌宠，支持联动 **Antigravity（反重力）、Codex 和 DeepSeek Harness（DSH）**。它会通过气泡展示思考、工作和等待确认等状态，也能帮你查看 Codex 额度与 DeepSeek 余额。
+AgentPet 是一款 Windows 桌宠，支持联动 **Antigravity（反重力）、Codex、DeepSeek Harness（DSH）与 Claude Code**。它会通过气泡展示思考、工作和等待确认等状态，也能帮你查看 Codex 额度、Claude 额度与 DeepSeek 余额。
 
 点击桌宠可以查看看板，点击气泡可在额度、余额和随机台词之间切换，还能通过桌宠互动放松一下。
 
@@ -20,20 +20,21 @@ AgentPet 是一款 Windows 桌宠，支持联动 **Antigravity（反重力）、
 
 ## 🌟 功能介绍
 
-- **Agent 状态联动**：展示三个 Agent 的思考、工作和等待确认等状态。
-- **气泡三看板**：切换 Codex 额度、DeepSeek 余额和随机台词，也可以设置默认看板。
+- **Agent 状态联动与一键切窗**：展示 Antigravity、Codex、DSH 与 Claude Code 的思考、工作、等待回答、等待确认与任务完成状态；处于「等待回答 / 等待确认」或单任务「任务完成」时，点击气泡即可一键切回对应 Agent 窗口（支持还原最小化与唤醒隐藏在系统托盘中的客户端）。
+- **气泡多看板**：切换 Codex 额度、Claude 订阅额度、DeepSeek 余额和随机台词，可自由开关并设置默认看板。
+- **Claude 订阅额度**：支持读取本机 Claude Code 登录凭证（`~/.claude/.credentials.json`），自动区分双窗口同心环（5 小时 + 每周）与仅周额度单外环形态，低额联动告警，未登录或凭证失效时展示安全空态且绝不残留旧缓存。
 - **DeepSeek 余额提醒**：展示人民币余额及可用的充值、赠金明细，低于设定阈值时轻提醒。
-- **隐私与数据处理**：工作状态与 Codex 额度从本地读取；DeepSeek 余额由本机 DSH 宿主负责鉴权与查询，AgentPet 不读取或保管登录凭据。
+- **隐私与数据处理**：工作状态与 Codex 额度从本地读取；Claude 额度仅使用本机 Claude Code OAuth 凭证直连查询且绝不落盘或打印 Token；DeepSeek 余额由本机 DSH 宿主负责鉴权与查询。
 - **免安装便携**：解压后即可启动，无需安装桌宠程序。Agent 状态监控需要 Node.js，DeepSeek 余额功能需要本机 DSH。
-- **系统托盘**：显示或隐藏桌宠，切换角色和气泡面板。
+- **系统托盘与便捷操作**：精简 11 项一级托盘菜单，支持单行切换显示/隐藏桌宠、快速查看气泡看板、按需勾选「额度显示」（Codex / Claude / DeepSeek）、四源独立提醒控制，并在「系统设置」内置开机自启与角色主题化检查更新弹窗。
 - **屏幕边界保护**：按角色可见区域计算拖动边界，气泡不影响位置限制。
 
 ## 🚀 下载与使用
 
-前往 [v1.7.0 发布页](https://github.com/uoweme325/AgentPet/releases/tag/v1.7.0) 下载：
+前往 [v2.0.0 发布页](https://github.com/uoweme325/AgentPet/releases/tag/v2.0.0) 下载：
 
-- **日常使用**：[Windows 便携版](https://github.com/uoweme325/AgentPet/releases/download/v1.7.0/AgentPet_v1.7.0.zip)
-- **源码与测试**：[源码与测试包](https://github.com/uoweme325/AgentPet/releases/download/v1.7.0/AgentPet-v1.7.0-GitHub.zip)
+- **日常使用**：[Windows 便携版](https://github.com/uoweme325/AgentPet/releases/download/v2.0.0/AgentPet_v2.0.0.zip)
+- **源码与测试**：[源码与测试包](https://github.com/uoweme325/AgentPet/releases/download/v2.0.0/AgentPet-v2.0.0-GitHub.zip)
 
 解压后双击 **`启动 AgentPet.bat`**。需要桌面快捷方式时，运行 **`创建桌面快捷方式.bat`**。
 
@@ -48,6 +49,16 @@ AgentPet 是一款 Windows 桌宠，支持联动 **Antigravity（反重力）、
 ### DSH 审批提醒
 
 DSH 发出权限请求时，桌宠显示「等待确认」。如果会话一直没有决定或结束事件，提醒会在请求发出 30 分钟后自动收起。这个期限只影响桌宠的提醒，审批本身仍由 DSH 管理。
+
+## 📝 v2.0.0 更新日志
+
+- **支持 Claude Code**：新增 Claude Code 工作状态监控（思考、执行、等待回答、完成任务）与订阅额度显示，可同时查看 5 小时与每周剩余额度；Codex 或 Claude 额度用尽时将直接提示「耗尽」。
+- **点击气泡切回 Agent 窗口**：当 Antigravity、Codex、DSH 或 Claude Code 等待回答、等待确认，或刚完成任务时，点击桌宠气泡即可切回对应窗口，支持还原最小化与唤醒隐藏在系统托盘中的客户端。单任务完成后气泡将延长停留 15 秒方便点击，该功能可在托盘「气泡看板」中自由开关。
+- **提醒来源与额度按需开关**：任务完成提示音支持分别控制 Antigravity、Codex、DSH、Claude Code 四个来源；托盘新增「额度显示」选项，可按需开启 Codex、Claude、DeepSeek，未勾选的条目将不再显示与刷新。
+- **托盘内置开机自启与检查更新**：在托盘「系统设置」中可直接开关开机自启并检查新版本；检查更新窗口升级为跟随当前角色配色的圆角卡片样式。
+- **托盘与右键菜单优化**：托盘一级菜单由 18 项精简至 11 项，显示与隐藏桌宠合并为单行切换，右侧新增状态提示并统一对齐细节；右键桌宠快捷入口统一简化为「Codex 额度」「Claude 额度」「DeepSeek 余额」。
+
+[查看 v2.0.0 发布说明与校验文件](https://github.com/uoweme325/AgentPet/releases/tag/v2.0.0)
 
 ## 📝 v1.7.0 更新日志
 

@@ -690,9 +690,12 @@ try {
     }
 
     # --- Case 14: P2 Default panel tray & context menu scope (no .GetNewClosure leaks) ---
+    $prevDshCase14 = $Config.DeepSeekBalanceEnabled
+    $Config.DeepSeekBalanceEnabled = $true
     $Config.TrayEnabled = $true
     if (-not $script:NotifyIcon) { Initialize-TrayIcon }
     Build-ContextMenu
+    Sync-QuotaDisplayMenus
     Pump-Wpf
     $trayMenuStrip = $script:NotifyIcon.ContextMenuStrip
     $trayTag = $trayMenuStrip.Tag
@@ -747,15 +750,19 @@ try {
     Pump-Wpf
     $menuCtxIdleMode = [string]$Config.BubbleMode
     $menuCtxIdlePanel = [string]$script:currentBubblePanel
+    $Config.DeepSeekBalanceEnabled = $prevDshCase14
+    Sync-QuotaDisplayMenus
 
     # Task completion sound tray & WPF menu bidirectional sync checks
-    $tcDefaultOk = ([bool]$DefaultConfig.TaskCompleteSoundEnabled -and [bool]$DefaultConfig.MuteTaskSoundWhenHidden -and (-not [bool]$DefaultConfig.QuietHoursEnabled) -and ([string]$DefaultConfig.QuietHoursStart -eq '23:00') -and ([string]$DefaultConfig.QuietHoursEnd -eq '08:00') -and [bool]$DefaultConfig.AntigravityTranscriptCompleteEnabled)
+    $tcDefaultOk = ([bool]$DefaultConfig.TaskCompleteSoundEnabled -and [bool]$DefaultConfig.MuteTaskSoundWhenHidden -and (-not [bool]$DefaultConfig.QuietHoursEnabled) -and ([string]$DefaultConfig.QuietHoursStart -eq '23:00') -and ([string]$DefaultConfig.QuietHoursEnd -eq '08:00') -and [bool]$DefaultConfig.AntigravityTranscriptCompleteEnabled -and [bool]$DefaultConfig.CodexTaskCompleteEnabled -and [bool]$DefaultConfig.DshTaskCompleteEnabled -and [bool]$DefaultConfig.ClaudeTaskCompleteEnabled)
     $trayTag.TaskSound.PerformClick()
     Pump-Wpf
     $tcTrayOffCfg = [bool]$Config.TaskCompleteSoundEnabled
     $tcTrayOffWpf = [bool]$script:WpfTaskSoundMenuItem.IsChecked
+    $tcSubDisabledWhenMasterOff = ((-not $trayTag.TaskSourcesMenu.Enabled) -and (-not $trayTag.MuteHidden.Enabled) -and (-not $trayTag.QuietEnable.Enabled) -and (-not $trayTag.QuietPresets.Enabled) -and (-not $script:WpfTaskSourcesMenu.IsEnabled) -and (-not $script:WpfMuteHiddenMenuItem.IsEnabled))
     $trayTag.TaskSound.PerformClick()
     Pump-Wpf
+    $tcSubRestoredWhenMasterOn = ($trayTag.TaskSourcesMenu.Enabled -and $trayTag.MuteHidden.Enabled -and $trayTag.QuietEnable.Enabled -and $trayTag.QuietPresets.Enabled -and $script:WpfTaskSourcesMenu.IsEnabled -and $script:WpfMuteHiddenMenuItem.IsEnabled)
     $trayTag.AgComplete.PerformClick()
     Pump-Wpf
     $tcAgOffCfg = [bool]$Config.AntigravityTranscriptCompleteEnabled
@@ -789,12 +796,16 @@ try {
     $Config.QuietHoursEnabled = $false
     Build-ContextMenu
     Pump-Wpf
-    $tcRootTaskMenus = @($trayMenuStrip.Items | Where-Object { $_ -is [System.Windows.Forms.ToolStripMenuItem] -and [string]$_.Text -like '*任务完成*' })
+    $tcRootTaskMenus = @($trayMenuStrip.Items | Where-Object { $_ -is [System.Windows.Forms.ToolStripMenuItem] -and ([string]$_.Text -like '*任务完成*' -or [string]$_.Text -eq '提醒设置') })
     $tcInSingleSubmenu = (
         $tcRootTaskMenus.Count -eq 1 -and
         $trayTag.TaskCompleteMenu -eq $tcRootTaskMenus[0] -and
         $trayTag.TaskCompleteMenu.DropDownItems.Contains($trayTag.TaskSound) -and
-        $trayTag.TaskCompleteMenu.DropDownItems.Contains($trayTag.AgComplete) -and
+        $trayTag.TaskCompleteMenu.DropDownItems.Contains($trayTag.TaskSourcesMenu) -and
+        $trayTag.TaskSourcesMenu.DropDownItems.Contains($trayTag.AgComplete) -and
+        $trayTag.TaskSourcesMenu.DropDownItems.Contains($trayTag.CodexComplete) -and
+        $trayTag.TaskSourcesMenu.DropDownItems.Contains($trayTag.DshComplete) -and
+        $trayTag.TaskSourcesMenu.DropDownItems.Contains($trayTag.ClaudeComplete) -and
         $trayTag.TaskCompleteMenu.DropDownItems.Contains($trayTag.MuteHidden) -and
         $trayTag.TaskCompleteMenu.DropDownItems.Contains($trayTag.QuietEnable) -and
         $trayTag.TaskCompleteMenu.DropDownItems.Contains($trayTag.QuietPresets)
@@ -817,7 +828,9 @@ try {
         noTrayHideOpt   = (-not $trayHasDisableOption)
         trayOffCfg      = $tcTrayOffCfg
         trayOffWpf      = $tcTrayOffWpf
+        subDisabledWhenMasterOff = $tcSubDisabledWhenMasterOff
         trayRestoredCfg = [bool]$Config.TaskCompleteSoundEnabled
+        subRestoredWhenMasterOn = $tcSubRestoredWhenMasterOn
         agOffCfg        = $tcAgOffCfg
         agOffWpf        = $tcAgOffWpf
         agOnCfg         = $tcAgOnCfg
@@ -1438,6 +1451,29 @@ try {
     $roundedMenu.trayMenuCount = $trayMenus.Count
 
     $roundedMenu.trayToggleRemoved = ($null -eq $script:TrayMenu.Tag.TrayEnabled)
+    # Verify Tray -> 额度显示 multi-select dynamically shows/hides quota entries in both WPF context menu & tray bubble menu
+    $quotaToggleCheck = [ordered]@{}
+    $quotaToggleCheck.dshVisibleInitially = ($script:WpfShowDeepSeekItem.Visibility -eq 'Visible' -and $script:TrayMenu.Tag.DeepSeekItem.Available)
+    $script:TrayMenu.Tag.DshEnable.PerformClick()
+    $quotaToggleCheck.dshHiddenAfterUncheck = ($script:WpfShowDeepSeekItem.Visibility -eq 'Collapsed' -and -not $script:TrayMenu.Tag.DeepSeekItem.Available)
+    $script:TrayMenu.Tag.DshEnable.PerformClick()
+    $quotaToggleCheck.dshRestored = ($script:WpfShowDeepSeekItem.Visibility -eq 'Visible' -and $script:TrayMenu.Tag.DeepSeekItem.Available)
+    $script:TrayMenu.Tag.CodexEnable.PerformClick()
+    $quotaToggleCheck.codexHiddenAfterUncheck = ($script:WpfShowQuotaItem.Visibility -eq 'Collapsed' -and -not $script:TrayMenu.Tag.QuotaItem.Available)
+    $script:TrayMenu.Tag.CodexEnable.PerformClick()
+    $quotaToggleCheck.codexRestored = ($script:WpfShowQuotaItem.Visibility -eq 'Visible' -and $script:TrayMenu.Tag.QuotaItem.Available)
+    $roundedMenu.quotaDisplaySync = $quotaToggleCheck
+    $roundedMenu.trayHasAutoStart = ($null -ne $script:TrayMenu.Tag.AutoStart)
+    $roundedMenu.trayHasCheckUpdate = ($null -ne $script:TrayMenu.Tag.CheckUpdate)
+    $roundedMenu.trayRootLabels = @($script:TrayMenu.Items | Where-Object { $_ -is [System.Windows.Forms.ToolStripMenuItem] -and $_.Available } | ForEach-Object { [string]$_.Text })
+    $roundedMenu.trayOpenAgentInBubbleSub = ($script:TrayMenu.Tag.BubbleMenu.DropDownItems.Contains($script:TrayMenu.Tag.OpenAgent))
+    $roundedMenu.trayResetAtRoot = ($script:TrayMenu.Items.Contains($script:TrayMenu.Tag.ResetPos))
+    $roundedMenu.traySystemSubHasLowFreq = (
+        $script:TrayMenu.Tag.SystemMenu.DropDownItems.Contains($script:TrayMenu.Tag.AutoStart) -and
+        $script:TrayMenu.Tag.SystemMenu.DropDownItems.Contains($script:TrayMenu.Tag.StartHidden) -and
+        $script:TrayMenu.Tag.SystemMenu.DropDownItems.Contains($script:TrayMenu.Tag.CheckUpdate)
+    )
+    $roundedMenu.trayLowBalInAlerts = ($script:TrayMenu.Tag.TaskCompleteMenu.DropDownItems.Contains($script:TrayMenu.Tag.LowBal))
     if ($script:NotifyIcon) {
         $script:NotifyIcon.Visible = $false
         $script:NotifyIcon.Dispose()
@@ -1465,13 +1501,12 @@ try {
     $manualInspection = [ordered]@{ entries = @(); lifecycle = @(); transitions = @() }
     $defaultModeBeforeInspection = [string]$Config.BubbleMode
     $trayBubble = $script:TrayMenu.Items | Where-Object { $_.Text -eq '气泡看板' }
-    $trayCredentials = $script:TrayMenu.Items | Where-Object { $_.Text -eq 'DeepSeek 凭据管理' }
     $entryCases = @(
-        @{ Name = 'wpf-quota'; Mode = 'quota'; Item = ($Window.ContextMenu.Items | Where-Object { $_.Header -eq '查看并刷新 Codex 额度' }) },
-        @{ Name = 'wpf-deepseek'; Mode = 'deepseek'; Item = ($Window.ContextMenu.Items | Where-Object { $_.Header -eq '查看并刷新 DeepSeek 余额' }) },
+        @{ Name = 'wpf-quota'; Mode = 'quota'; Item = ($Window.ContextMenu.Items | Where-Object { $_.Header -eq 'Codex 额度' }) },
+        @{ Name = 'wpf-deepseek'; Mode = 'deepseek'; Item = ($Window.ContextMenu.Items | Where-Object { $_.Header -eq 'DeepSeek 余额' }) },
         @{ Name = 'tray-quota'; Mode = 'quota'; Item = ($trayBubble.DropDownItems | Where-Object { $_.Text -eq 'Codex 额度' }) },
+        @{ Name = 'tray-claude'; Mode = 'claude'; Item = ($trayBubble.DropDownItems | Where-Object { $_.Text -eq 'Claude 额度' }) },
         @{ Name = 'tray-deepseek'; Mode = 'deepseek'; Item = ($trayBubble.DropDownItems | Where-Object { $_.Text -eq 'DeepSeek 余额' }) },
-        @{ Name = 'tray-refresh'; Mode = 'deepseek'; Item = ($trayCredentials.DropDownItems | Where-Object { $_.Text -eq '立即刷新 DeepSeek 余额' }) },
         @{ Name = 'button-quota'; Mode = 'quota'; Item = $RefreshQuotaBtn },
         @{ Name = 'button-deepseek'; Mode = 'deepseek'; Item = $RefreshDeepSeekBtn }
     )
@@ -1771,13 +1806,18 @@ try {
             hiddenAfterTick = [bool]$script:manualBubbleHidden
         }
     }
-    # From active busy 'quote', clicking Bubble blank cycles quote -> quota -> deepseek with Start-UserBubbleInspection
+    # From active busy 'quote', clicking Bubble blank cycles quote -> quota -> claude -> deepseek with Start-UserBubbleInspection
+    $Config.CodexQuotaEnabled = $true
+    $Config.ClaudeQuotaEnabled = $true
+    $Config.DeepSeekBalanceEnabled = $true
     Show-TemporaryQuoteBubble 'claude' 5.5
     Pump-Wpf
     Invoke-LeftClickUp $Bubble
     $cycleQuoteToQuota = [ordered]@{ panel = [string]$script:currentBubblePanel; active = [string]$script:userInspectPanel }
     Invoke-LeftClickUp $Bubble
-    $cycleQuotaToDeepSeek = [ordered]@{ panel = [string]$script:currentBubblePanel; active = [string]$script:userInspectPanel }
+    $cycleQuotaToClaude = [ordered]@{ panel = [string]$script:currentBubblePanel; active = [string]$script:userInspectPanel }
+    Invoke-LeftClickUp $Bubble
+    $cycleClaudeToDeepSeek = [ordered]@{ panel = [string]$script:currentBubblePanel; active = [string]$script:userInspectPanel }
 
     # Hover extension (+2s) on temporary quote, 2s grace after leave, & clean expiration back to work
     Show-TemporaryQuoteBubble 'claude' 5.5
@@ -1951,7 +1991,8 @@ try {
         busyQuote = [ordered]@{
             entries = $quoteEntries
             cycleQuoteToQuota = $cycleQuoteToQuota
-            cycleQuotaToDeepSeek = $cycleQuotaToDeepSeek
+            cycleQuotaToClaude = $cycleQuotaToClaude
+            cycleClaudeToDeepSeek = $cycleClaudeToDeepSeek
             extendedSeconds = [Math]::Round($quoteExtendedSeconds, 2)
             leaveSeconds = [Math]::Round($quoteLeaveSeconds, 2)
             duringLeavePanel = $quoteDuringLeavePanel
@@ -2451,7 +2492,7 @@ try {
         $Config.FontScale = $testFontScale
         Update-FontScale
         Set-ActiveBubblePanel 'quota'
-        foreach ($level in @(@{ short = 26; week = 25 }, @{ short = 25; week = 10 }, @{ short = 10; week = 26 })) {
+        foreach ($level in @(@{ short = 26; week = 25 }, @{ short = 25; week = 10 }, @{ short = 10; week = 26 }, @{ short = 0; week = 0 })) {
             Set-TestQuotaRemaining $level.short $level.week
             Pump-Wpf
             $quotaContentBounds = [System.Windows.Rect]::new(0,0,$sceneText.ActualWidth,$sceneText.ActualHeight)
@@ -2835,8 +2876,80 @@ try {
 
     Build-ContextMenu
 
-    # The main harness omits startup/exit handlers. Register the production exit hook
-    # and change a slider in a closed menu to isolate the window-exit save fallback.
+    # Verify bubble clicks without activating any of the user's real Agent windows.
+    function global:Invoke-FocusWaitingAgentWindow($statusObj) {
+        $script:focusRequests += (Resolve-WaitingAgentTarget $statusObj).Key
+        return ''
+    }
+    function Click-WorkSurface($element) {
+        $click = [System.Windows.Input.MouseButtonEventArgs]::new(
+            [System.Windows.Input.Mouse]::PrimaryDevice, 0, [System.Windows.Input.MouseButton]::Left)
+        $click.RoutedEvent = [System.Windows.Input.Mouse]::MouseUpEvent
+        $element.RaiseEvent($click)
+    }
+    $toggle = $script:TrayMenu.Tag.OpenAgent
+    if (-not $toggle -or $toggle.Text -ne '点击气泡打开对应 Agent') { throw 'Agent focus toggle must live in tray bubble submenu' }
+    if (-not $toggle.Checked) { throw 'Agent focus must default on for existing configs' }
+    $script:focusRequests = @()
+    $script:manualBubbleHidden = $false
+    $script:trayWindowHidden = $false
+    $Config.PauseMonitorUntil = 0
+    Stop-UserBubbleInspection
+    Reset-TaskCompletionTracker 'TestInit'
+    $start = [datetime]::UtcNow
+    $asked = @{ state = 'waiting'; source = 'Codex'; rawId = 'one'; task = 'choose' }
+    Apply-AgentStatus $asked $start
+    Click-WorkSurface $WorkTask
+    $toggle.PerformClick()
+    if ($Config.ClickBubbleOpensAgent -ne $false) { throw 'Tray switch did not disable focus' }
+    Click-WorkSurface $WorkTask
+    $asked.state = 'approval'
+    Apply-AgentStatus $asked $start
+    Click-WorkSurface $WorkTask
+    $toggle.PerformClick()
+    Click-WorkSurface $WorkHeader
+    $ended = @{ state = 'success'; source = 'Codex'; rawId = 'one'; task = 'finished' }
+    Apply-AgentStatus $ended $start
+    Click-WorkSurface $WorkTask
+    Apply-AgentStatus $ended ($start.AddSeconds(5))
+    Apply-AgentStatus @{ state = 'idle' } ($start.AddSeconds(8))
+    if ($script:agentBusy -or -not $script:isBubbleOpen -or $script:currentBubblePanel -ne 'work' -or
+        $script:bubbleCloseTime -ne $start.AddSeconds(15)) { throw 'Solo completion must remain clickable until its original deadline while idle' }
+    Click-WorkSurface $WorkTask
+    $toggle.PerformClick()
+    Click-WorkSurface $WorkHeader
+    $toggle.PerformClick()
+    Apply-AgentStatus @{ state = 'waiting'; source = 'Claude Code'; rawId = 'two' } ($start.AddSeconds(9))
+    Click-WorkSurface $WorkTask
+    if (($script:focusRequests -join ',') -ne 'codex,codex,codex,codex,claude' -or $script:soloCompletionUntil) {
+        throw "Wrong focus destination or stale completion: $script:focusRequests"
+    }
+    foreach ($negative in @(
+        @{ state = 'result'; source = 'Codex' },
+        @{ state = 'error'; source = 'Codex' },
+        @{ state = 'success'; source = 'DSH'; completion = @{ outcome = 'aborted' } },
+        @{ state = 'done'; source = 'Codex'; totalActiveSessions = 1 },
+        @{ state = 'done'; source = 'Codex'; sessionSnapshots = @(
+            @{ state = 'success'; source = 'Codex' }, @{ state = 'calling'; source = 'DSH' }) }
+    )) {
+        if (Get-SoloCompletionDeadline $negative $start) { throw 'Extended a step, failed turn, or concurrent completion' }
+    }
+
+    Reset-TaskCompletionTracker 'TestInit'
+    $working = @{ state = 'working'; source = 'Codex'; rawId = 'one' }
+    $peer = @{ state = 'working'; source = 'DSH'; rawId = 'two' }
+    Apply-AgentStatus (@{ state = 'working'; source = 'Codex'; rawId = 'one'; sessionSnapshots = @($working, $peer) }) $start
+    Apply-AgentStatus $ended ($start.AddSeconds(1))
+    Apply-AgentStatus @{ state = 'idle' } ($start.AddSeconds(8))
+    if ($script:soloCompletionUntil -or $script:isBubbleOpen) { throw 'Concurrent work received a solo hold' }
+    Reset-TaskCompletionTracker 'TestInit'
+    Apply-AgentStatus $working $start
+    Apply-AgentStatus $ended $start
+    Apply-AgentStatus @{ state = 'idle' } ($start.AddSeconds(8))
+    Apply-AgentStatus @{ state = 'idle' } ($start.AddSeconds(16))
+    if ($script:isBubbleOpen -or $script:lastWorkStatusObj) { throw 'Expired completion kept an obsolete click target' }
+
+    # Register the production exit hook to test its slider save fallback.
     $closedHook = $repositoryAst.Find({ param($node)
         $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
         $node.Member.Value -eq 'Add_Closed' -and $node.Expression.Extent.Text -eq '$Window'
@@ -2938,7 +3051,7 @@ try {
     const res = spawnSync(
       'powershell.exe',
       ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', driverPath],
-      { encoding: 'utf8', timeout: 75000 }
+      { encoding: 'utf8', timeout: 120000 }
     );
     assert.ifError(res.error);
     assert.equal(
@@ -3191,7 +3304,9 @@ try {
     assert.equal(data.menuScope.taskSoundSync.noTrayHideOpt, true, 'tray menu must not expose hide/disable tray icon toggle');
     assert.equal(data.menuScope.taskSoundSync.trayOffCfg, false, 'tray task sound toggle must flip TaskCompleteSoundEnabled to false');
     assert.equal(data.menuScope.taskSoundSync.trayOffWpf, false, 'tray task sound toggle must sync WPF menu item');
+    assert.equal(data.menuScope.taskSoundSync.subDisabledWhenMasterOff, true, 'master task sound OFF must gray out dependent sub-items in both menus');
     assert.equal(data.menuScope.taskSoundSync.trayRestoredCfg, true, 'tray task sound second click must restore true');
+    assert.equal(data.menuScope.taskSoundSync.subRestoredWhenMasterOn, true, 'master task sound ON must re-enable dependent sub-items');
     assert.equal(data.menuScope.taskSoundSync.agOffCfg, false, 'tray Antigravity complete toggle must flip AntigravityTranscriptCompleteEnabled to false');
     assert.equal(data.menuScope.taskSoundSync.agOffWpf, false, 'tray Antigravity complete toggle must sync WPF menu item');
     assert.equal(data.menuScope.taskSoundSync.agOnCfg, true, 'WPF Antigravity complete toggle must restore AntigravityTranscriptCompleteEnabled to true');
@@ -3389,9 +3504,25 @@ try {
     assert.equal(rm.trayHasNativeGutter, false);
     assert.ok(rm.trayMenuCount > 1);
     assert.deepEqual(rm.rootLabels, [
-      '切换角色', '动作形态', '查看并刷新 Codex 额度', '查看并刷新 DeepSeek 余额', '随机台词', '外观',
-      '打盹时间', '定时碎碎念', '音效与音量', '状态播报（播报中）', '悬停详情', '查看任务详情', '窗口置顶', '重置位置到右下角'
+      '切换角色', '动作形态', 'Codex 额度', 'Claude 额度', 'DeepSeek 余额', '随机台词', '外观',
+      '打盹时间', '定时碎碎念', '音效与音量', '状态播报（播报中）', '悬停详情', '查看任务详情', '窗口置顶',
+      '重置位置到右下角'
     ]);
+    assert.equal(rm.quotaDisplaySync.dshVisibleInitially, true, 'checked DeepSeek must appear in desktop & tray menus');
+    assert.equal(rm.quotaDisplaySync.dshHiddenAfterUncheck, true, 'unchecking DeepSeek in 额度显示 must hide menu entries');
+    assert.equal(rm.quotaDisplaySync.dshRestored, true, 're-checking DeepSeek must restore menu entries');
+    assert.equal(rm.quotaDisplaySync.codexHiddenAfterUncheck, true, 'unchecking Codex in 额度显示 must hide menu entries');
+    assert.equal(rm.quotaDisplaySync.codexRestored, true, 're-checking Codex must restore menu entries');
+    assert.equal(rm.trayHasAutoStart, true, '开机自启 must live in tray menu');
+    assert.equal(rm.trayHasCheckUpdate, true, '检查更新 must live in tray menu');
+    assert.deepEqual(rm.trayRootLabels, [
+      '隐藏桌宠', '气泡看板', '状态播报', '提醒设置', '悬停详情', '额度显示', '切换角色',
+      '重置位置到右下角', '打开完整菜单', '系统设置', '退出 AgentPet'
+    ], 'streamlined tray root menu must match the agreed 11-item layout');
+    assert.equal(rm.trayOpenAgentInBubbleSub, true, '点击气泡打开对应 Agent must live inside 气泡看板 submenu');
+    assert.equal(rm.trayResetAtRoot, true, '重置位置到右下角 must remain at tray root level');
+    assert.equal(rm.traySystemSubHasLowFreq, true, '开机自启/启动时隐藏桌宠/检查更新 must live inside 系统设置 submenu');
+    assert.equal(rm.trayLowBalInAlerts, true, 'DeepSeek 余额过低提醒 must live inside 提醒设置 submenu');
     assert.equal(rm.rootRowHeight, 32);
     assert.deepEqual(rm.appearanceLabels.map(label => label.split(' (')[0]), ['立绘缩放比例', '气泡缩放', '气泡字体大小', '气泡印章风格']);
     assert.equal(rm.trayToggleRemoved, true, 'TrayEnabled toggle must be removed from tray menu tag');
@@ -3475,8 +3606,10 @@ try {
     }
     assert.equal(c23.busyQuote.cycleQuoteToQuota.panel, 'quota', 'FIX-02: clicking busy quote must cycle to quota');
     assert.equal(c23.busyQuote.cycleQuoteToQuota.active, 'quota', 'FIX-02: cycling quote -> quota while busy must activate inspection');
-    assert.equal(c23.busyQuote.cycleQuotaToDeepSeek.panel, 'deepseek', 'FIX-02: clicking quota must cycle to deepseek');
-    assert.equal(c23.busyQuote.cycleQuotaToDeepSeek.active, 'deepseek', 'FIX-02: cycling quota -> deepseek while busy must activate inspection');
+    assert.equal(c23.busyQuote.cycleQuotaToClaude.panel, 'claude', 'FIX-02: clicking quota must cycle to claude');
+    assert.equal(c23.busyQuote.cycleQuotaToClaude.active, 'claude', 'FIX-02: cycling quota -> claude while busy must activate inspection');
+    assert.equal(c23.busyQuote.cycleClaudeToDeepSeek.panel, 'deepseek', 'FIX-02: clicking claude must cycle to deepseek');
+    assert.equal(c23.busyQuote.cycleClaudeToDeepSeek.active, 'deepseek', 'FIX-02: cycling claude -> deepseek while busy must activate inspection');
     assert.ok(c23.busyQuote.extendedSeconds >= 1.4, `FIX-02: hover must extend temporary quote (~+1.7s expected, got ${c23.busyQuote.extendedSeconds})`);
     assert.ok(Math.abs(c23.busyQuote.leaveSeconds - 2) < 0.05, `FIX-02: leaving quote must start 2s grace (got ${c23.busyQuote.leaveSeconds})`);
     assert.equal(c23.busyQuote.duringLeavePanel, 'quote', 'FIX-02: must stay quote during 2s leave grace');
@@ -3622,9 +3755,9 @@ try {
       assert.equal(row.stamp, row.remaining > 25);
       assert.equal(row.alert, row.remaining <= 25);
     }
-    assert.equal(readability.alerts.length, 12);
+    assert.equal(readability.alerts.length, 16);
     for (const row of readability.alerts) {
-      const state = row.remaining <= 10 ? '紧张' : row.remaining <= 25 ? '偏低' : '';
+      const state = row.remaining <= 0 ? '耗尽' : row.remaining <= 10 ? '紧张' : row.remaining <= 25 ? '偏低' : '';
       const context = `Case 25 ${row.scale}/${row.row}/${row.remaining}%`;
       assert.equal(row.visible, Boolean(state), context);
       assert.equal(row.percent, `${row.remaining}%`, context);
