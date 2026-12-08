@@ -1,7 +1,7 @@
 ﻿Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Drawing, System.Windows.Forms
 
 $ErrorActionPreference = 'Continue'
-$script:AppVersion = "2.0.0"
+$script:AppVersion = "2.0.1"
 $BaseDir = if ($PSScriptRoot) { $PSScriptRoot } elseif ($MyInvocation.MyCommand.Path) { Split-Path -Parent $MyInvocation.MyCommand.Path } else { (Get-Location).Path }
 
 # ============================================================================
@@ -3053,13 +3053,10 @@ function Get-OrCreateWorkSourcePillElement($style, [double]$fs) {
         $script:WorkSecondaryPillPool[$key] = New-WorkSourcePillElement $style $fs
     }
     $pill = $script:WorkSecondaryPillPool[$key]
-    $iconSz = [Math]::Round(13.0 * $fs, 1)
     if ($pill.Tag) {
         $img = $pill.Tag.Image
         $tb = $pill.Tag.Label
         if ($img) {
-            $img.Width = $iconSz
-            $img.Height = $iconSz
             if ($script:AgentIcons -and $script:AgentIcons.ContainsKey($key)) {
                 if ($img.Source -ne $script:AgentIcons[$key]) { $img.Source = $script:AgentIcons[$key] }
                 $img.Visibility = [System.Windows.Visibility]::Visible
@@ -3131,18 +3128,70 @@ function Get-WorkCoopHintElement([double]$fs) {
     return $script:WorkCoopHintTextBlock
 }
 
-function Set-WorkSourcePillsSpacing($padArr, $marginArr, $otherStyles, [double]$fs) {
-    $pad = [System.Windows.Thickness]::new($padArr[0], $padArr[1], $padArr[2], $padArr[3])
-    $mgn = [System.Windows.Thickness]::new($marginArr[0], $marginArr[1], $marginArr[2], $marginArr[3])
+function Set-WorkSourcePillsDisplayMode([bool]$iconOnly, $otherStyles, [double]$fs) {
+    $iconSz = [Math]::Round($(if ($iconOnly) { 14.0 } else { 13.0 }) * $fs, 1)
+    $corner = [System.Windows.CornerRadius]::new($(if ($iconOnly) { 9.5 } else { 8.5 }))
+
     if ($WorkSourceBadge) {
-        $WorkSourceBadge.Padding = $pad
-        $WorkSourceBadge.Margin  = $mgn
+        $WorkSourceBadge.CornerRadius = $corner
+        $hasPrimaryIcon = ($WorkSourceIcon -and $null -ne $WorkSourceIcon.Source)
+        $compactPrimary = ($iconOnly -and $hasPrimaryIcon)
+        if ($WorkSource) {
+            $WorkSource.Visibility = if ($compactPrimary) { [System.Windows.Visibility]::Collapsed } else { [System.Windows.Visibility]::Visible }
+        }
+        if ($WorkSourceIcon) {
+            $WorkSourceIcon.Width = $iconSz
+            $WorkSourceIcon.Height = $iconSz
+            $hasCount = ($WorkSourceCount -and $WorkSourceCount.Visibility -eq [System.Windows.Visibility]::Visible)
+            $WorkSourceIcon.Margin = if ($compactPrimary) {
+                if ($hasCount) { [System.Windows.Thickness]::new(0, 0, 2.5, 0) } else { [System.Windows.Thickness]::new(0) }
+            } else {
+                [System.Windows.Thickness]::new(0, 0, 4, 0)
+            }
+        }
+        if ($WorkSourceCount) {
+            $WorkSourceCount.Margin = if ($compactPrimary) { [System.Windows.Thickness]::new(0) } else { [System.Windows.Thickness]::new(4, 0, 0, 0) }
+        }
     }
+
     foreach ($os in $otherStyles) {
         $pill = Get-OrCreateWorkSourcePillElement $os $fs
-        if ($pill) {
-            $pill.Padding = $pad
-            $pill.Margin  = $mgn
+        if (-not $pill) { continue }
+        $pill.CornerRadius = $corner
+        if ($pill.Tag) {
+            $img = $pill.Tag.Image
+            $tb  = $pill.Tag.Label
+            $hasIcon = ($img -and $null -ne $img.Source)
+            $compactSec = ($iconOnly -and $hasIcon)
+            if ($tb) {
+                $tb.Visibility = if ($compactSec) { [System.Windows.Visibility]::Collapsed } else { [System.Windows.Visibility]::Visible }
+            }
+            if ($img) {
+                $img.Width = $iconSz
+                $img.Height = $iconSz
+                $img.Margin = if ($compactSec) { [System.Windows.Thickness]::new(0) } else { [System.Windows.Thickness]::new(0, 0, 4, 0) }
+            }
+        }
+    }
+}
+
+function Set-WorkSourcePillsSpacing($padArr, $marginArr, $otherStyles, [double]$fs, [switch]$InlineRow) {
+    $pad = [System.Windows.Thickness]::new($padArr[0], $padArr[1], $padArr[2], $padArr[3])
+    $mgn = [System.Windows.Thickness]::new($marginArr[0], $marginArr[1], $marginArr[2], $marginArr[3])
+    $zeroMgn = [System.Windows.Thickness]::new(0)
+    $allPills = New-Object System.Collections.ArrayList
+    if ($WorkSourceBadge) { [void]$allPills.Add($WorkSourceBadge) }
+    foreach ($os in $otherStyles) {
+        $pill = Get-OrCreateWorkSourcePillElement $os $fs
+        if ($pill) { [void]$allPills.Add($pill) }
+    }
+    for ($i = 0; $i -lt $allPills.Count; $i++) {
+        $p = $allPills[$i]
+        $p.Padding = $pad
+        if ($InlineRow -and $i -eq ($allPills.Count - 1)) {
+            $p.Margin = $zeroMgn
+        } else {
+            $p.Margin = $mgn
         }
     }
 }
@@ -3177,34 +3226,62 @@ function Update-WorkTaskLineBudget {
         }
     }
 
-    $otherStyles = if ($script:WorkActiveSecondaryStyles) { @($script:WorkActiveSecondaryStyles) } else { @() }
+    $otherStyles = @(if ($script:WorkActiveSecondaryStyles) { $script:WorkActiveSecondaryStyles })
     $otherCount = $otherStyles.Count
     $displayedSources = 1 + $otherCount
     $isHighlightedChip = [bool]$script:WorkIsStateChipHighlighted
+    $isIconOnlyMulti = ($displayedSources -ge 3)
 
-    # Step 1: Decide single-source inline vs multi/wrapped row using baseline pill & chip padding
+    # Step 1: Decide inline Row-1 vs wrapped Row-2 placement using baseline pill & chip padding
     $WorkStateChip.Padding = if ($isHighlightedChip) { [System.Windows.Thickness]::new(6, 1.5, 6, 1.5) } else { [System.Windows.Thickness]::new(0) }
-    $WorkSourceBadge.Padding = [System.Windows.Thickness]::new(5, 1, 5.5, 1)
-    $WorkSourceBadge.Margin  = [System.Windows.Thickness]::new(0)
-
-    $isInlineSingleSource = $false
-    if ($displayedSources -eq 1 -and $WorkDot -and $WorkHeader) {
-        $WorkStateChip.Measure([System.Windows.Size]::new([double]::PositiveInfinity, $cardMaxH))
-        $WorkSourceBadge.Measure([System.Windows.Size]::new([double]::PositiveInfinity, $cardMaxH))
-        $chipW  = $WorkStateChip.DesiredSize.Width
-        $badgeW = $WorkSourceBadge.DesiredSize.Width
-        $isInlineSingleSource = (($chipW + 8.0 + $badgeW) -le ($availBannerW + 0.01))
+    Set-WorkSourcePillsDisplayMode $isIconOnlyMulti $otherStyles $fs
+    $iconOnlyPad = @(4.5, 2.0, 4.5, 2.0)
+    if ($isIconOnlyMulti) {
+        Set-WorkSourcePillsSpacing $iconOnlyPad @(0.0, 0.0, 3.5, 0.0) $otherStyles $fs -InlineRow
+    } else {
+        $WorkSourceBadge.Padding = [System.Windows.Thickness]::new(5, 1, 5.5, 1)
+        $WorkSourceBadge.Margin  = [System.Windows.Thickness]::new(0)
     }
 
-    # Step 2: Stable container placement (keep secondary pills strictly in WorkSourcesPanel)
+    $isInlineSourceRow = $false
+    if ($WorkDot -and $WorkHeader) {
+        if ($displayedSources -eq 1) {
+            $WorkStateChip.Measure([System.Windows.Size]::new([double]::PositiveInfinity, $cardMaxH))
+            $WorkSourceBadge.Measure([System.Windows.Size]::new([double]::PositiveInfinity, $cardMaxH))
+            $chipW  = $WorkStateChip.DesiredSize.Width
+            $badgeW = $WorkSourceBadge.DesiredSize.Width
+            $isInlineSourceRow = (($chipW + 8.0 + $badgeW) -le ($availBannerW + 0.01))
+        } elseif ($isIconOnlyMulti) {
+            $WorkStateChip.Measure([System.Windows.Size]::new([double]::PositiveInfinity, $cardMaxH))
+            $chipW = $WorkStateChip.DesiredSize.Width
+            $WorkSourceBadge.Measure([System.Windows.Size]::new([double]::PositiveInfinity, $cardMaxH))
+            $totalIconsW = $WorkSourceBadge.DesiredSize.Width
+            foreach ($os in $otherStyles) {
+                $spPill = Get-OrCreateWorkSourcePillElement $os $fs
+                if ($spPill) {
+                    $spPill.Measure([System.Windows.Size]::new([double]::PositiveInfinity, $cardMaxH))
+                    $totalIconsW += $spPill.DesiredSize.Width
+                }
+            }
+            $isInlineSourceRow = (($chipW + 8.0 + $totalIconsW) -le ($availBannerW + 0.01))
+        }
+    }
+
+    # Step 2: Stable container placement
     $emptyList = New-Object System.Collections.ArrayList
-    if ($isInlineSingleSource) {
+    if ($isInlineSourceRow) {
         [void](Set-PanelChildrenExact $WorkSourcesPanel $emptyList)
         $WorkSourcesPanel.Visibility = [System.Windows.Visibility]::Collapsed
         if ($WorkCoopHintInline) { $WorkCoopHintInline.Visibility = [System.Windows.Visibility]::Collapsed }
-        $WorkSourceBadge.Margin = [System.Windows.Thickness]::new(0)
         $inlineDesired = New-Object System.Collections.ArrayList
         [void]$inlineDesired.Add($WorkSourceBadge)
+        if ($isIconOnlyMulti) {
+            foreach ($os in $otherStyles) {
+                [void]$inlineDesired.Add((Get-OrCreateWorkSourcePillElement $os $fs))
+            }
+        } else {
+            $WorkSourceBadge.Margin = [System.Windows.Thickness]::new(0)
+        }
         [void](Set-PanelChildrenExact $WorkInlineSourceHost $inlineDesired)
         $WorkInlineSourceHost.Visibility = [System.Windows.Visibility]::Visible
     } else {
@@ -3271,12 +3348,17 @@ function Update-WorkTaskLineBudget {
         param($tr)
         $WorkHeaderBanner.Padding = [System.Windows.Thickness]::new($tr.BannerPad[0], $tr.BannerPad[1], $tr.BannerPad[2], $tr.BannerPad[3])
         $WorkStateChip.Padding    = [System.Windows.Thickness]::new($tr.ChipPad[0], $tr.ChipPad[1], $tr.ChipPad[2], $tr.ChipPad[3])
-        if ($isInlineSingleSource) {
-            $WorkSourceBadge.Padding = [System.Windows.Thickness]::new($tr.PillPad[0], $tr.PillPad[1], $tr.PillPad[2], $tr.PillPad[3])
-            $WorkSourceBadge.Margin  = [System.Windows.Thickness]::new(0)
+        if ($isInlineSourceRow) {
+            if ($isIconOnlyMulti) {
+                Set-WorkSourcePillsSpacing $iconOnlyPad @(0.0, 0.0, 3.5, 0.0) $otherStyles $fs -InlineRow
+            } else {
+                $WorkSourceBadge.Padding = [System.Windows.Thickness]::new($tr.PillPad[0], $tr.PillPad[1], $tr.PillPad[2], $tr.PillPad[3])
+                $WorkSourceBadge.Margin  = [System.Windows.Thickness]::new(0)
+            }
             $WorkSourcesPanel.Margin = [System.Windows.Thickness]::new(0)
         } else {
-            Set-WorkSourcePillsSpacing $tr.PillPad $tr.PillMargin $otherStyles $fs
+            $usePad = if ($isIconOnlyMulti) { $iconOnlyPad } else { $tr.PillPad }
+            Set-WorkSourcePillsSpacing $usePad $tr.PillMargin $otherStyles $fs
             $WorkSourcesPanel.Margin = [System.Windows.Thickness]::new(0, $tr.SrcTop, 0, 0)
         }
         $WorkHeaderBanner.InvalidateMeasure()
@@ -3329,12 +3411,17 @@ function Update-WorkTaskLineBudget {
     $sp = $chosen.Spec
     $WorkHeaderBanner.Padding = [System.Windows.Thickness]::new($sp.BannerPad[0], $sp.BannerPad[1], $sp.BannerPad[2], $sp.BannerPad[3])
     $WorkStateChip.Padding    = [System.Windows.Thickness]::new($sp.ChipPad[0], $sp.ChipPad[1], $sp.ChipPad[2], $sp.ChipPad[3])
-    if ($isInlineSingleSource) {
-        $WorkSourceBadge.Padding = [System.Windows.Thickness]::new($sp.PillPad[0], $sp.PillPad[1], $sp.PillPad[2], $sp.PillPad[3])
-        $WorkSourceBadge.Margin  = [System.Windows.Thickness]::new(0)
+    if ($isInlineSourceRow) {
+        if ($isIconOnlyMulti) {
+            Set-WorkSourcePillsSpacing $iconOnlyPad @(0.0, 0.0, 3.5, 0.0) $otherStyles $fs -InlineRow
+        } else {
+            $WorkSourceBadge.Padding = [System.Windows.Thickness]::new($sp.PillPad[0], $sp.PillPad[1], $sp.PillPad[2], $sp.PillPad[3])
+            $WorkSourceBadge.Margin  = [System.Windows.Thickness]::new(0)
+        }
         $WorkSourcesPanel.Margin = [System.Windows.Thickness]::new(0)
     } else {
-        Set-WorkSourcePillsSpacing $sp.PillPad $sp.PillMargin $otherStyles $fs
+        $usePad = if ($isIconOnlyMulti) { $iconOnlyPad } else { $sp.PillPad }
+        Set-WorkSourcePillsSpacing $usePad $sp.PillMargin $otherStyles $fs
         $WorkSourcesPanel.Margin = [System.Windows.Thickness]::new(0, $sp.SrcTop, 0, 0)
     }
     $WorkContentGroup.Margin = [System.Windows.Thickness]::new($sp.BodyMargin[0], $sp.BodyMargin[1], $sp.BodyMargin[2], $sp.BodyMargin[3])
@@ -3376,7 +3463,9 @@ function Update-WorkTaskLineBudget {
         Tier                  = $sp.Name
         BannerHeight          = [Math]::Round($chosen.BannerHeight, 2)
         CardHeight            = 0.0
-        InlineSingleSource    = $isInlineSingleSource
+        InlineSingleSource    = ($isInlineSourceRow -and $displayedSources -eq 1)
+        InlineSourceRow       = $isInlineSourceRow
+        IconOnlyMulti         = $isIconOnlyMulti
         DisplayedSources      = $displayedSources
         NaturalLines          = $natLines
         LinesBudget           = $linesBudget
@@ -3929,7 +4018,7 @@ function Update-DetailHoverState {
 
     $now = [DateTime]::UtcNow
     $screenPt = Get-AgentPetCursorScreenPosition
-    $inSources = (Test-ElementHit $WorkSourcesPanel $screenPt) -or (Test-ElementHit $WorkSourceBadge $screenPt)
+    $inSources = (Test-ElementHit $WorkSourcesPanel $screenPt) -or (Test-ElementHit $WorkSourceBadge $screenPt) -or (Test-ElementHit $WorkInlineSourceHost $screenPt)
     $inTrigger = (-not $inSources) -and (-not (Test-ElementHit $WorkDetailButton $screenPt)) -and
         ((Test-ElementHit $WorkHeaderBanner $screenPt) -or (Test-ElementHit $WorkHeaderRow $screenPt) -or (Test-ElementHit $WorkTask $screenPt))
     $inDetail = $false
@@ -9682,10 +9771,12 @@ function Apply-AgentStatus($stObj, [DateTime]$UtcNow = [DateTime]::UtcNow) {
         $agDesc = if ($stObj.agents.antigravity) { "$($stObj.agents.antigravity.state)" } else { "空闲" }
         $cxDesc = if ($stObj.agents.codex) { "$($stObj.agents.codex.state)" } else { "空闲" }
         $dsDesc = if ($stObj.agents.dsh) { "$($stObj.agents.dsh.state)" } else { "空闲" }
+        $clDesc = if ($stObj.agents.claude) { "$($stObj.agents.claude.state)" } else { "空闲" }
         if ($stObj.agents.antigravity -and $stObj.agents.antigravity.sessionCount -gt 1) { $agDesc += " ($($stObj.agents.antigravity.sessionCount) 个会话)" }
         if ($stObj.agents.codex -and $stObj.agents.codex.sessionCount -gt 1) { $cxDesc += " ($($stObj.agents.codex.sessionCount) 个会话)" }
         if ($stObj.agents.dsh -and $stObj.agents.dsh.sessionCount -gt 1) { $dsDesc += " ($($stObj.agents.dsh.sessionCount) 个会话)" }
-        $overviewTip = "【Agent 实时看板】`nAntigravity: $agDesc`nCodex: $cxDesc`nDSH: $dsDesc"
+        if ($stObj.agents.claude -and $stObj.agents.claude.sessionCount -gt 1) { $clDesc += " ($($stObj.agents.claude.sessionCount) 个会话)" }
+        $overviewTip = "【Agent 实时看板】`nAntigravity: $agDesc`nCodex: $cxDesc`nDSH: $dsDesc`nClaude Code: $clDesc"
         if ([string]$WorkSourceBadge.ToolTip -cne $overviewTip) { $WorkSourceBadge.ToolTip = $overviewTip }
         if ($WorkSourcesPanel -and ([string]$WorkSourcesPanel.ToolTip -cne $overviewTip)) { $WorkSourcesPanel.ToolTip = $overviewTip }
         foreach ($os in $otherActiveStyles) {

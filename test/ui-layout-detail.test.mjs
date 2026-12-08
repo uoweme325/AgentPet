@@ -243,7 +243,7 @@ function Set-WorkPayload([string]$source, [string]$task, [string]$state = 'worki
     $srcList = if ($sources) { $sources } else { @($source) }
     $detail = if ($null -ne $taskDetail) { $taskDetail } else { $task }
     $resolvedStateText = $stateText
-    $agObj = $null; $dshObj = $null; $codexObj = $null
+    $agObj = $null; $dshObj = $null; $codexObj = $null; $claudeObj = $null
     foreach ($s in $srcList) {
         $entry = [PSCustomObject]@{
             source       = $s
@@ -256,6 +256,8 @@ function Set-WorkPayload([string]$source, [string]$task, [string]$state = 'worki
             'antigravity' { $agObj = $entry }
             'dsh'         { $dshObj = $entry }
             'codex'       { $codexObj = $entry }
+            'claude'      { $claudeObj = $entry }
+            'claude code' { $claudeObj = $entry }
         }
     }
     $obj = [PSCustomObject]@{
@@ -271,6 +273,7 @@ function Set-WorkPayload([string]$source, [string]$task, [string]$state = 'worki
             antigravity = $agObj
             dsh         = $dshObj
             codex       = $codexObj
+            claude      = $claudeObj
         }
     }
     Apply-AgentStatus $obj
@@ -377,6 +380,36 @@ try {
     # Restore default FontScale=1.0 for Scheme 3 & DetailWindow checks
     $Config.FontScale = 1.0
     Update-FontScale
+
+    # --- Case 5b: 4-agent concurrent icon-only single-row badges + restore to 1-agent text ---
+    Set-WorkPayload -source 'Claude Code' -task '已按典籍上的蓝图动笔改代码啦~' -workingCount 1 -sources @('Claude Code', 'Antigravity', 'Codex', 'DSH')
+    $quadInlineCount = $WorkInlineSourceHost.Children.Count
+    $quadTextHidden = ($WorkSource.Visibility -eq [System.Windows.Visibility]::Collapsed)
+    $quadSecTextHidden = $true
+    foreach ($ch in $WorkInlineSourceHost.Children) {
+        if ($ch -ne $WorkSourceBadge -and $ch.Tag -and $ch.Tag.Label -and $ch.Tag.Label.Visibility -ne [System.Windows.Visibility]::Collapsed) {
+            $quadSecTextHidden = $false
+        }
+    }
+    $quadBannerH = Safe-Round $WorkHeaderBanner.ActualHeight
+    $quadIcons = @($WorkSourceIcon) + @($WorkInlineSourceHost.Children | Where-Object { $_ -ne $WorkSourceBadge } | ForEach-Object { $_.Tag.Image })
+    $quadAllIcons14 = ($quadIcons.Count -eq 4 -and @($quadIcons | Where-Object {
+        -not $_.IsVisible -or $_.Width -ne 14 -or $_.Height -ne 14
+    }).Count -eq 0)
+    Set-WorkPayload -source 'Claude Code' -task 'Two sources' -sources @('Claude Code', 'Codex')
+    $twoFullNames = ($WorkSource.IsVisible -and $WorkSource.Text -eq 'Claude Code' -and
+        $script:WorkSecondaryPillPool['codex'].Tag.Label.IsVisible -and $script:WorkSecondaryPillPool['codex'].Tag.Label.Text -eq 'Codex')
+    Set-WorkPayload -source 'Antigravity' -task '单源恢复文字验证' -workingCount 1 -sources @('Antigravity')
+    $quadRestoredText = ($WorkSource.Visibility -eq [System.Windows.Visibility]::Visible)
+    $quadIconOnly = [ordered]@{
+        inlineCount    = $quadInlineCount
+        primaryHidden  = $quadTextHidden
+        secHidden      = $quadSecTextHidden
+        bannerHeight   = $quadBannerH
+        allIcons14     = $quadAllIcons14
+        twoFullNames   = $twoFullNames
+        restoredText   = $quadRestoredText
+    }
     $animStage = $Window.FindName('AnimationStage')
 
     function Get-BubbleStageSnapshot([string]$tag) {
@@ -486,10 +519,10 @@ try {
     $Config.BubbleScale = 1.0
     Update-BubbleScale
 
-    # --- Case 10 (CH-05 & CH-06 / R3): Tier 3 stress at 1.4x (3 sources + waiting) & Zero-line 1 -> 0 -> 1 recovery + 0-line hover ---
+    # --- Case 10 (CH-05 & CH-06 / R3): Tier 3 stress at 1.4x (2 wide text sources + waiting) & Zero-line 1 -> 0 -> 1 recovery + 0-line hover ---
     $Config.FontScale = 1.4
     Update-FontScale
-    Set-WorkPayload -source 'Antigravity' -task $veryLongTask -state 'waiting' -workingCount 12 -sources @('Antigravity', 'Codex', 'DSH')
+    Set-WorkPayload -source 'Antigravity' -task $veryLongTask -state 'waiting' -workingCount 12 -sources @('Antigravity', 'Codex')
     $tier3Stress = [ordered]@{
         summary       = $script:LastWorkLayoutSummary
         bodyVis       = [string]$WorkBodyArea.Visibility
@@ -2981,6 +3014,7 @@ try {
         dshInline           = $dshInline
         agFs14WrapLong      = $agFs14WrapLong
         multiFs08           = $multiFs08
+        quadIconOnly        = $quadIconOnly
         pillRefReused       = $pillRefReused
         badgeTooltipPresent = $badgeTooltipPresent
         detailOnBadgeHover  = $detailOnBadgeHover
@@ -3109,6 +3143,13 @@ try {
     assert.equal(data.multiFs08.sourcesPanelVis, 'Visible');
     assert.ok(data.multiFs08.childCount >= 2, 'multi-source row must display primary + secondary badges');
     assert.equal(data.pillRefReused, true, 'unchanged heartbeat must reuse pooled secondary pill instance');
+    assert.equal(data.quadIconOnly.inlineCount, 4, 'all 4 active agents must fit inline as icon-only badges at FontScale 1.0');
+    assert.equal(data.quadIconOnly.allIcons14, true, 'all four visible compact icons must be 14×14 at 100%');
+    assert.equal(data.quadIconOnly.twoFullNames, true, 'switching to two sources must restore both full names');
+    assert.equal(data.quadIconOnly.primaryHidden, true, 'primary label must hide in 4-agent icon-only mode');
+    assert.equal(data.quadIconOnly.secHidden, true, 'secondary labels must hide in 4-agent icon-only mode');
+    assert.ok(data.quadIconOnly.bannerHeight <= 42, `4-agent single-row banner must stay compact (${data.quadIconOnly.bannerHeight})`);
+    assert.equal(data.quadIconOnly.restoredText, true, 'returning to 1 agent must restore full label text');
 
     // Assertions: AC06 header trigger vs inline pill exclusion
     assert.equal(data.badgeTooltipPresent, true, 'WorkSourceBadge overview ToolTip must remain active');
@@ -3227,8 +3268,8 @@ try {
       assert.ok(g.stageLeft >= -0.5 && g.stageRight <= 390.5 && g.stageTop >= -0.5 && g.tailBottom <= 390.5, `${g.tag} entity must remain inside 390x390 stage`);
     }
 
-    assert.equal(data.tier3Stress.summary.Tier, 'ExtremeCompact', '1.4x 3-source waiting must engage Tier 3 ExtremeCompact');
-    assert.ok(data.tier3Stress.summary.LinesBudget >= 1, '1.4x 3-source waiting must retain >= 1 whole body line');
+    assert.equal(data.tier3Stress.summary.Tier, 'ExtremeCompact', '1.4x wrapped multi-source waiting must engage Tier 3 ExtremeCompact');
+    assert.ok(data.tier3Stress.summary.LinesBudget >= 1, '1.4x wrapped multi-source waiting must retain >= 1 whole body line');
     assert.equal(data.tier3Stress.bodyVis, 'Visible');
     assert.ok(data.tier3Stress.borderH <= 128.5, `1.4x stress card height <= 128, got ${data.tier3Stress.borderH}`);
 

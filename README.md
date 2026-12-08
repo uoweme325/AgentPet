@@ -31,10 +31,10 @@ AgentPet 是一款 Windows 桌宠，支持联动 **Antigravity（反重力）、
 
 ## 🚀 下载与使用
 
-前往 [v2.0.0 发布页](https://github.com/uoweme325/AgentPet/releases/tag/v2.0.0) 下载：
+前往 [v2.0.1 发布页](https://github.com/uoweme325/AgentPet/releases/tag/v2.0.1) 下载：
 
-- **日常使用**：[Windows 便携版](https://github.com/uoweme325/AgentPet/releases/download/v2.0.0/AgentPet_v2.0.0.zip)
-- **源码与测试**：[源码与测试包](https://github.com/uoweme325/AgentPet/releases/download/v2.0.0/AgentPet-v2.0.0-GitHub.zip)
+- **日常使用**：[Windows 便携版](https://github.com/uoweme325/AgentPet/releases/download/v2.0.1/AgentPet_v2.0.1.zip)
+- **源码与测试**：[源码与测试包](https://github.com/uoweme325/AgentPet/releases/download/v2.0.1/AgentPet-v2.0.1-GitHub.zip)
 
 解压后双击 **`启动 AgentPet.bat`**。需要桌面快捷方式时，运行 **`创建桌面快捷方式.bat`**。
 
@@ -49,6 +49,14 @@ AgentPet 是一款 Windows 桌宠，支持联动 **Antigravity（反重力）、
 ### DSH 审批提醒
 
 DSH 发出权限请求时，桌宠显示「等待确认」。如果会话一直没有决定或结束事件，提醒会在请求发出 30 分钟后自动收起。这个期限只影响桌宠的提醒，审批本身仍由 DSH 管理。
+
+## 📝 v2.0.1 更新日志
+
+- **并行工作气泡更紧凑**。三个或更多助手同时活跃时，工作气泡使用图标。在 100% 字号下，图标统一为 14×14。两个来源时仍显示完整名称。
+- **工作详情补上 Claude Code**。悬停查看来源时，可以看到 Claude Code 的状态和会话数。
+- **项目页同步工作预览**。五个角色均可切换四来源单行图标与双来源全名，并体验两种印章。
+
+[查看 v2.0.1 发布说明与校验文件](https://github.com/uoweme325/AgentPet/releases/tag/v2.0.1)
 
 ## 📝 v2.0.0 更新日志
 
