@@ -55,32 +55,6 @@ function writeErrorLog(msg) {
   } catch {}
 }
 
-// Process-level safety guards so background daemon writes crashes to runtime-error.log
-process.on('uncaughtException', err => {
-  const stack = err?.stack || String(err);
-  writeErrorLog(`Uncaught exception: ${stack}`);
-});
-process.on('unhandledRejection', reason => {
-  const stack = reason instanceof Error ? reason.stack : JSON.stringify(reason);
-  writeErrorLog(`Unhandled rejection: ${stack}`);
-});
-
-// WO-09: Log SIGTERM / SIGINT / exit
-process.on('SIGTERM', () => {
-  writeErrorLog('AgentMonitor received SIGTERM. Shutting down gracefully.');
-  process.exit(0);
-});
-process.on('SIGINT', () => {
-  writeErrorLog('AgentMonitor received SIGINT. Shutting down gracefully.');
-  process.exit(0);
-});
-const PROBE_MODE = process.argv.includes('--test-scan');
-
-process.on('exit', code => {
-  if (PROBE_MODE) return;
-  writeErrorLog(`AgentMonitor process exited with code ${code}.`);
-});
-
 const SCAN_MS = 500;
 const ACTIVE_MAX_AGE_MS = 180_000;
 const WAITING_MAX_AGE_MS = 300_000;
@@ -1519,7 +1493,7 @@ class AgentMonitor {
     this.lastQuotaAt = 0;
     this.quotaBusy = false;
     this.lastCodexQuotaEnabled = undefined;
-    this.lastFlagMtime = 0;
+    this.pendingFlagDeletes = new Map();
     this.parentPid = options.parentPid || null;
     const rawStall = options.stallSeconds != null ? Number(options.stallSeconds) : 45;
     this.stallEnabled = Number.isFinite(rawStall) && rawStall > 0;
@@ -1572,7 +1546,6 @@ class AgentMonitor {
     this.stopped = false;
     this.lastBalanceAt = 0;
     this.lastBalanceFetchAttempt = 0;
-    this.lastFlagBalanceMtime = 0;
     this.balanceBackoffIndex = -1;
     this.balanceRetryAfterUntil = 0;
     this.cachedBalanceData = null;
@@ -1581,7 +1554,6 @@ class AgentMonitor {
     this.cachedDshPort = null;
     this.lastDshPortCheck = 0;
     this.activeHostSignature = null;
-    this.lastFlagClaudeQuotaMtime = 0;
     this.claudeQuotaPoller = new ClaudeQuotaPoller({
       onChange: (payload) => {
         if (!this.stopped) this.onChange(payload);
@@ -1595,14 +1567,53 @@ class AgentMonitor {
   }
 
   readPetConfig() {
-    try {
-      const configPath = path.join(this.paths.appDir, 'config.json');
-      if (fs.existsSync(configPath)) {
-        const raw = fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, '');
-        return JSON.parse(raw);
+    if (this.tickConfig) return this.tickConfig;
+    const file = path.join(this.paths.appDir, 'config.json');
+    let invalid = false;
+    for (const candidate of [file, file + '.bak']) {
+      try {
+        const st = fs.statSync(candidate);
+        const key = [candidate, st.mtimeMs, st.ctimeMs, st.size, st.ino].join('|');
+        if (key === this.configKey) return this.goodConfig;
+        const config = JSON.parse(fs.readFileSync(candidate, 'utf8').replace(/^\uFEFF/, ''));
+        if (!config || typeof config !== 'object' || Array.isArray(config) ||
+            ['ClaudeQuotaEnabled', 'CodexQuotaEnabled', 'DeepSeekBalanceEnabled'].some(
+              name => name in config && typeof config[name] !== 'boolean')) {
+          throw new Error('Invalid configuration');
+        }
+        this.goodConfig = config;
+        this.configKey = key;
+        return config;
+      } catch (error) {
+        const now = Date.now();
+        if (error.code !== 'ENOENT') invalid = true;
+        if (error.code !== 'ENOENT' && (!this.configWarningAt || now - this.configWarningAt >= 60000)) {
+          this.configWarningAt = now;
+          writeErrorLog('Configuration unreadable. Using last valid settings or backup.');
+        }
+        if (this.goodConfig) return this.goodConfig;
       }
-    } catch {}
-    return {};
+    }
+    if (!invalid) return {}; // First launch before the UI saves its defaults.
+    return { ClaudeQuotaEnabled: false, CodexQuotaEnabled: false, DeepSeekBalanceEnabled: false };
+  }
+
+  consumeRefreshFlag(file) {
+    if (!file || !fs.existsSync(file)) return null;
+    try {
+      const st = fs.statSync(file);
+      const id = fs.readFileSync(file, 'utf8').trim() || String(st.mtimeMs);
+      const repeated = this.pendingFlagDeletes.get(file) === id;
+      try {
+        fs.unlinkSync(file);
+        this.pendingFlagDeletes.delete(file);
+      } catch {
+        this.pendingFlagDeletes.set(file, id);
+      }
+      return repeated ? null : st;
+    } catch {
+      return null;
+    }
   }
 
   resolveDshHomeDir(customDir) {
@@ -1855,12 +1866,28 @@ class AgentMonitor {
       this.startParentWatchdog(this.parentPid);
     }
     // Keep timer referenced so the Node.js event loop runs permanently as a background daemon
+    this.lastTickAt = Date.now();
     this.timer = setInterval(() => {
-      flushPendingWrites(Date.now());
-      this.scan();
-      this.checkQuotaTrigger();
-      this.checkClaudeQuotaTrigger(false);
-      this.checkBalanceTrigger();
+      const now = Date.now();
+      if (now < this.lastTickAt) {
+        const shift = now - this.lastTickAt;
+        for (const key of ['lastBalanceAt', 'lastQuotaAt', 'lastBalanceFetchAttempt', 'balanceRetryAfterUntil',
+          'pendingForceBalanceAt', '_lastHeartbeat', 'lastLiveQuotaAt']) {
+          if (this[key]) this[key] += shift;
+        }
+        this.claudeQuotaPoller.shiftClock(shift);
+      }
+      this.lastTickAt = now;
+      flushPendingWrites(now);
+      this.tickConfig = this.readPetConfig();
+      try {
+        this.scan();
+        this.checkQuotaTrigger();
+        this.checkClaudeQuotaTrigger(false);
+        this.checkBalanceTrigger();
+      } finally {
+        this.tickConfig = null;
+      }
     }, SCAN_MS);
   }
 
@@ -1882,17 +1909,7 @@ class AgentMonitor {
   checkClaudeQuotaTrigger(initialForce = false) {
     const config = this.readPetConfig();
     const claudeEnabled = (config.ClaudeQuotaEnabled !== false);
-    let force = Boolean(initialForce);
-    try {
-      if (fs.existsSync(this.paths.refreshClaudeQuotaFlag)) {
-        const st = fs.statSync(this.paths.refreshClaudeQuotaFlag);
-        if (st.mtimeMs > this.lastFlagClaudeQuotaMtime) {
-          this.lastFlagClaudeQuotaMtime = st.mtimeMs;
-          force = true;
-        }
-        try { fs.unlinkSync(this.paths.refreshClaudeQuotaFlag); } catch {}
-      }
-    } catch {}
+    const force = Boolean(this.consumeRefreshFlag(this.paths.refreshClaudeQuotaFlag)) || initialForce;
     if (this.claudeQuotaPoller) {
       this.claudeQuotaPoller.checkTrigger({ enabled: claudeEnabled, force });
     }
@@ -1905,20 +1922,9 @@ class AgentMonitor {
     const now = Date.now();
 
     // AP04: 每轮先消费手动刷新标记，再决定通知或查询，避免配置变化的早退分支留下标记
-    let force = false;
-    let forceRequestAt = 0;
-    try {
-      if (fs.existsSync(this.paths.refreshBalanceFlag)) {
-        const st = fs.statSync(this.paths.refreshBalanceFlag);
-        if (st.mtimeMs > this.lastFlagBalanceMtime) {
-          this.lastFlagBalanceMtime = st.mtimeMs;
-          force = true;
-          const flooredMtime = Number.isFinite(st.mtimeMs) ? Math.floor(st.mtimeMs) : 0;
-          forceRequestAt = (flooredMtime > 0 && flooredMtime <= now) ? flooredMtime : now;
-        }
-        try { fs.unlinkSync(this.paths.refreshBalanceFlag); } catch {}
-      }
-    } catch {}
+    const flag = this.consumeRefreshFlag(this.paths.refreshBalanceFlag);
+    const force = Boolean(flag);
+    const forceRequestAt = flag ? Math.min(now, Math.floor(flag.mtimeMs)) : 0;
 
     const configChanged = this.lastConfigSig !== undefined && this.lastConfigSig !== configSig;
     this.lastConfigSig = configSig;
@@ -2430,18 +2436,7 @@ class AgentMonitor {
     const enabledChanged = this.lastCodexQuotaEnabled !== undefined && this.lastCodexQuotaEnabled !== codexEnabled;
     this.lastCodexQuotaEnabled = codexEnabled;
 
-    let force = false;
-    try {
-      if (fs.existsSync(this.paths.refreshFlag)) {
-        const st = fs.statSync(this.paths.refreshFlag);
-        if (st.mtimeMs > this.lastFlagMtime) {
-          this.lastFlagMtime = st.mtimeMs;
-          force = true;
-        }
-        try { fs.unlinkSync(this.paths.refreshFlag); } catch {}
-      }
-    } catch {}
-
+    let force = Boolean(this.consumeRefreshFlag(this.paths.refreshFlag));
     if (!codexEnabled) return;
     if (enabledChanged) force = true;
 
@@ -2899,7 +2894,7 @@ class AgentMonitor {
     const convDir = this.paths.antigravityDb || path.join(os.homedir(), '.gemini', 'antigravity', 'conversations');
     if (!fs.existsSync(convDir)) return null;
     let candidates = this.antigravityDbCandidates;
-    if (now - this.lastAgDbScan >= 2000 || candidates === null) {
+    if (now < this.lastAgDbScan || now - this.lastAgDbScan >= 2000 || candidates === null) {
       candidates = [];
       try {
         for (const f of fs.readdirSync(convDir).filter(f => f.endsWith('.db'))) {
@@ -3091,7 +3086,7 @@ class AgentMonitor {
   checkAntigravityTranscript(now) {
     if (!fs.existsSync(this.paths.antigravity)) return null;
     let candidates = this.antigravityTranscriptCandidates;
-    if (now - this.lastAgTranscriptScan >= 2000 || candidates === null) {
+    if (now < this.lastAgTranscriptScan || now - this.lastAgTranscriptScan >= 2000 || candidates === null) {
       candidates = [];
       try {
         for (const conv of fs.readdirSync(this.paths.antigravity)) {
@@ -3704,7 +3699,7 @@ class AgentMonitor {
     let latestMtime = forcedMtime;
 
     // P2-3: Low-frequency directory iteration (every 2000ms), fast single stat check in-between
-    if (!forcedFile && this.dshLatestFile && (now - this.lastDshScanTime < 2000)) {
+    if (!forcedFile && this.dshLatestFile && now >= this.lastDshScanTime && (now - this.lastDshScanTime < 2000)) {
       try {
         const st = fs.statSync(this.dshLatestFile);
         if (now - st.mtimeMs < WAITING_MAX_AGE_MS) {
@@ -4348,7 +4343,7 @@ class AgentMonitor {
     // Scan every rollout candidate. A session can keep receiving events while
     // its filename and filesystem mtime remain older than newer sessions.
     // Limiting this to the newest N filenames loses such active sessions.
-    if (this.codexRolloutCandidates.length > 0 && (now - this.lastCodexRolloutScan) < 5000) {
+    if (this.codexRolloutCandidates.length > 0 && now >= this.lastCodexRolloutScan && (now - this.lastCodexRolloutScan) < 5000) {
       const refreshed = [];
       for (const c of this.codexRolloutCandidates) {
         // Do not stat stale historical rollouts on every 500ms tick. The
@@ -4847,6 +4842,15 @@ if (isMain) {
     }
   } catch {}
 
+  // Observe fatal errors without overriding Node's failure exit code.
+  process.on('uncaughtExceptionMonitor', (error, origin) => {
+    writeErrorLog(origin + ': ' + (error?.stack || String(error)));
+  });
+  process.once('exit', code => {
+    removeOwnedPid();
+    writeErrorLog('AgentMonitor process exited with code ' + code);
+  });
+
   // Record own PID metadata
   try {
     const pidMeta = {
@@ -4879,10 +4883,7 @@ if (isMain) {
     }
   });
 
-  monitor.start();
-
-  function safeCleanup() {
-    monitor.stop();
+  function removeOwnedPid() {
     try {
       if (fs.existsSync(monPidPath)) {
         const raw = fs.readFileSync(monPidPath, 'utf8');
@@ -4895,14 +4896,14 @@ if (isMain) {
     } catch {}
   }
 
-  process.on('SIGTERM', () => {
-    safeCleanup();
-    process.exit(0);
-  });
-  process.on('SIGINT', () => {
-    safeCleanup();
-    process.exit(0);
-  });
+  for (const signal of ['SIGTERM', 'SIGINT']) {
+    process.once(signal, () => {
+      writeErrorLog('AgentMonitor received ' + signal);
+      monitor.stop();
+      process.exit(0);
+    });
+  }
+  monitor.start();
 }
 
 export { AgentMonitor, parseCodexRateLimits, atomicWriteJson, writeJsonWithRetry, flushPendingWrites, dispatchRuntimeWrite, pendingWrites, isStateFresh, refreshDynamicState, isHeldState, finalizeTaskDetail, redactDetailSecrets, DETAIL_MAX_CODE_POINTS, DETAIL_TRUNCATE_SUFFIX, makeCompletion, finalizeSessionCompletion };

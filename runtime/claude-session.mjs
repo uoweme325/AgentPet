@@ -126,7 +126,7 @@ export function resolveClaudeProjectsDir(options = {}) {
   return path.join(cfgDir, 'projects');
 }
 
-function readTailLines(filePath, size) {
+function readTailLines(filePath, size, promptsOnly) {
   const start = Math.max(0, size - TAIL_BYTES);
   const len = size - start;
   if (len <= 0) return [];
@@ -135,6 +135,8 @@ function readTailLines(filePath, size) {
     const buf = Buffer.alloc(len);
     const bytesRead = fs.readSync(fd, buf, 0, len, start);
     let text = buf.subarray(0, bytesRead).toString('utf8').replace(/^\uFEFF/, '');
+    // A Unicode escape could encode a tool name. Parse those logs normally.
+    if (promptsOnly && !/AskUserQuestion|ExitPlanMode|\\u/.test(text)) return [];
     const lines = text.split(/\r?\n/);
     if (start > 0 && lines.length > 0) {
       lines.shift(); // Drop potentially truncated leading partial line
@@ -171,8 +173,10 @@ export function parseClaudeSessionJsonl(lines, {
   let lastStopReason = null;
   let latestCompletion = null;
   const pendingTools = new Map();
+  let questionId;
 
-  const setState = (state, task, detail, at) => {
+  const setState = (state, task, detail, at, toolId) => {
+    questionId = toolId && (state === 'waiting' || state === 'approval') ? rawId + ':' + toolId : undefined;
     lastState = state;
     lastTask = task;
     lastDetail = detail;
@@ -226,7 +230,7 @@ export function parseClaudeSessionJsonl(lines, {
         if (!remaining) {
           setState('thinking', '正在消化工具输出…', null, at);
         } else {
-          setState(remaining.state, remaining.task, remaining.detail, remaining.state === 'working' ? at : remaining.at);
+          setState(remaining.state, remaining.task, remaining.detail, remaining.state === 'working' ? at : remaining.at, remaining.id);
         }
       } else if (hasUserText) {
         turnSeq++;
@@ -259,7 +263,7 @@ export function parseClaudeSessionJsonl(lines, {
             const info = summarizeClaudeTool(blk.name, blk.input);
             const id = blk.id || `${blk.name}:${at}`;
             const startedAt = pendingTools.get(id)?.at ?? at;
-            pendingTools.set(id, { ...info, at: startedAt });
+            pendingTools.set(id, { ...info, id, at: startedAt });
             if (info.state !== 'working' && startedAt + WAITING_MAX_AGE_MS > now) {
               recheckAt?.(startedAt + WAITING_MAX_AGE_MS);
             }
@@ -291,7 +295,7 @@ export function parseClaudeSessionJsonl(lines, {
         };
       } else if (activeTool) {
         latestCompletion = null;
-        setState(activeTool.state, activeTool.task, activeTool.detail, activeTool.state === 'working' ? at : activeTool.at);
+        setState(activeTool.state, activeTool.task, activeTool.detail, activeTool.state === 'working' ? at : activeTool.at, activeTool.id);
       } else if (foundThinking) {
         latestCompletion = null;
         setState('thinking', '正在深度思考与规划…', null, at);
@@ -307,7 +311,7 @@ export function parseClaudeSessionJsonl(lines, {
 
   if (lastState === 'success') {
     if (age > TERMINAL_HOLD_MS) return null;
-    recheckAt?.(latestAt + TERMINAL_HOLD_MS + 1);
+    recheckAt?.(latestAt + TERMINAL_HOLD_MS + 1, true);
     return {
       source: 'Claude Code',
       rawId,
@@ -333,6 +337,7 @@ export function parseClaudeSessionJsonl(lines, {
       sessionId: rawId,
       sessionKey: `Claude Code|${rawId}`,
       state: lastState,
+      questionId,
       task: lastTask,
       baseTask: lastTask,
       taskDetail: lastDetail,
@@ -343,12 +348,12 @@ export function parseClaudeSessionJsonl(lines, {
   }
 
   if (age > ACTIVE_MAX_AGE_MS) return null;
-  recheckAt?.(latestAt + ACTIVE_MAX_AGE_MS + 1);
+  recheckAt?.(latestAt + ACTIVE_MAX_AGE_MS + 1, true);
 
   let finalState = lastState;
   if (stallEnabled && stallMs > 0 && (lastState === 'working' || lastState === 'thinking') && lastStopReason !== 'end_turn') {
     if (age >= stallMs) finalState = 'stalled';
-    else recheckAt?.(latestAt + stallMs);
+    else recheckAt?.(latestAt + stallMs, true);
   }
 
   return {
@@ -373,14 +378,15 @@ export class ClaudeSessionMonitor {
     this.homeDir = options.homeDir || null;
     this.stallEnabled = options.stallEnabled !== false;
     this.stallMs = options.stallMs ?? 45_000;
-    this.lastDirScanAt = 0;
+    this.lastDirScanAt = -Infinity;
+    this.overflowChecks = new Map();
     this.candidateFiles = [];
     this.fileCache = new Map();
   }
 
   discoverCandidateFiles(now) {
     const scanAge = now - this.lastDirScanAt;
-    if (scanAge >= 0 && scanAge < DIR_RESCAN_MS && this.candidateFiles.length > 0) {
+    if (scanAge >= 0 && scanAge < DIR_RESCAN_MS) {
       return this.candidateFiles;
     }
     this.lastDirScanAt = now;
@@ -391,6 +397,7 @@ export class ClaudeSessionMonitor {
     });
     if (!fs.existsSync(dir)) {
       this.candidateFiles = [];
+      this.overflowChecks.clear();
       this.fileCache.clear();
       return this.candidateFiles;
     }
@@ -411,8 +418,8 @@ export class ClaudeSessionMonitor {
           const full = path.join(projPath, ent.name);
           try {
             const st = fs.statSync(full);
-            if (now - st.mtimeMs <= CANDIDATE_LOOKBACK_MS) {
-              found.push({ file: full, rawId: ent.name, mtimeMs: st.mtimeMs, size: st.size });
+            if (st.mtimeMs <= now + FUTURE_TOLERANCE_MS && now - st.mtimeMs <= CANDIDATE_LOOKBACK_MS) {
+              found.push({ file: full, rawId: ent.name, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, ino: st.ino });
             }
           } catch {}
         }
@@ -421,6 +428,20 @@ export class ClaudeSessionMonitor {
 
     found.sort((a, b) => b.mtimeMs - a.mtimeMs);
     this.candidateFiles = found.slice(0, 8);
+    // Outside the normal eight sessions, keep only live prompts. Remember
+    // unchanged negative results without retaining their log contents.
+    const overflow = new Map();
+    for (const file of found.slice(8)) {
+      if (now - file.mtimeMs > WAITING_MAX_AGE_MS && !this.fileCache.has(file.file)) continue;
+      const prior = this.overflowChecks.get(file.file);
+      if (prior && scanAge >= 0 && now < prior.recheckAt && prior.mtimeMs === file.mtimeMs &&
+          prior.ctimeMs === file.ctimeMs && prior.size === file.size && prior.ino === file.ino) {
+        overflow.set(file.file, prior);
+        continue;
+      }
+      this.candidateFiles.push(file);
+    }
+    this.overflowChecks = overflow;
     const candidatePaths = new Set(this.candidateFiles.map(({ file }) => file));
     for (const file of this.fileCache.keys()) {
       if (!candidatePaths.has(file)) this.fileCache.delete(file);
@@ -433,7 +454,7 @@ export class ClaudeSessionMonitor {
     if (candidates.length === 0) return null;
 
     const activeSessions = [];
-    for (const c of candidates) {
+    for (const [index, c] of candidates.entries()) {
       let st;
       try {
         st = fs.statSync(c.file);
@@ -448,7 +469,7 @@ export class ClaudeSessionMonitor {
       if (!unchanged || now < cached.checkedAt || now >= cached.recheckAt) {
         let lines;
         try {
-          lines = unchanged ? cached.lines : readTailLines(c.file, st.size);
+          lines = unchanged ? cached.lines : readTailLines(c.file, st.size, index >= 8);
         } catch {
           this.fileCache.delete(c.file);
           continue;
@@ -458,12 +479,20 @@ export class ClaudeSessionMonitor {
           rawId: c.rawId,
           now,
           stallMs: this.stallMs,
-          stallEnabled: this.stallEnabled,
-          recheckAt: (at) => { nextCheckAt = Math.min(nextCheckAt, at); }
+          stallEnabled: index < 8 && this.stallEnabled,
+          // Overflow entries only need time-based rechecks for pending or future prompts.
+          recheckAt: (at, ordinary) => {
+            if (index < 8 || !ordinary) nextCheckAt = Math.min(nextCheckAt, at);
+          }
         });
         cached = { mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, ino: st.ino, lines,
           checkedAt: now, recheckAt: nextCheckAt, parsed };
         this.fileCache.set(c.file, cached);
+      }
+      if (index >= 8 && !['waiting', 'approval'].includes(cached.parsed?.state)) {
+        this.overflowChecks.set(c.file, { ...c, recheckAt: cached.recheckAt });
+        this.fileCache.delete(c.file);
+        continue;
       }
       if (cached.parsed) {
         const session = { ...cached.parsed };
@@ -472,6 +501,9 @@ export class ClaudeSessionMonitor {
       }
     }
 
+    if (candidates.length > 8) {
+      this.candidateFiles = candidates.filter((c, index) => index < 8 || this.fileCache.has(c.file));
+    }
     if (activeSessions.length === 0) return null;
 
     activeSessions.sort((a, b) => {

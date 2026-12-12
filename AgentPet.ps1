@@ -1,7 +1,7 @@
 ﻿Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Drawing, System.Windows.Forms
 
 $ErrorActionPreference = 'Continue'
-$script:AppVersion = "2.0.1"
+$script:AppVersion = "2.0.2"
 $BaseDir = if ($PSScriptRoot) { $PSScriptRoot } elseif ($MyInvocation.MyCommand.Path) { Split-Path -Parent $MyInvocation.MyCommand.Path } else { (Get-Location).Path }
 
 # ============================================================================
@@ -709,12 +709,21 @@ function Get-ValidDefaultBubbleMode {
 
 function Load-Config {
     $loaded = $null
+    $hadConfig = (Test-Path $ConfigPath) -or (Test-Path $ConfigBakPath)
+    function Read-SettingsObject([string]$json) {
+        if ($json.TrimStart() -notmatch '^\{') { throw 'Expected configuration object' }
+        $obj = $json | ConvertFrom-Json -ErrorAction Stop
+        foreach ($key in @('CodexQuotaEnabled','ClaudeQuotaEnabled','DeepSeekBalanceEnabled')) {
+            if ($obj.PSObject.Properties[$key] -and $obj.$key -isnot [bool]) { throw "Invalid switch $key" }
+        }
+        return $obj
+    }
     # 1. Try reading primary config.json
     if (Test-Path $ConfigPath) {
         try {
             $raw = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)
             if (-not [string]::IsNullOrWhiteSpace($raw)) {
-                $parsed = $raw | ConvertFrom-Json
+                $parsed = Read-SettingsObject $raw
                 if ($parsed) { $loaded = $parsed }
             }
         } catch {
@@ -727,7 +736,7 @@ function Load-Config {
         try {
             $rawBak = [System.IO.File]::ReadAllText($ConfigBakPath, [System.Text.Encoding]::UTF8)
             if (-not [string]::IsNullOrWhiteSpace($rawBak)) {
-                $parsedBak = $rawBak | ConvertFrom-Json
+                $parsedBak = Read-SettingsObject $rawBak
                 if ($parsedBak) {
                     $loaded = $parsedBak
                     Write-PetLog "Warning: Successfully recovered configuration from config.json.bak"
@@ -752,6 +761,11 @@ function Load-Config {
             if ($null -ne $loaded.$k) { $Config[$k] = $loaded.$k }
         }
     } else {
+        if ($hadConfig) {
+            $Config.CodexQuotaEnabled = $false
+            $Config.ClaudeQuotaEnabled = $false
+            $Config.DeepSeekBalanceEnabled = $false
+        }
         Save-Config
     }
     $Config.CodexQuotaEnabled = ($Config.CodexQuotaEnabled -ne $false)
@@ -4389,7 +4403,7 @@ function Get-WaitingBubbleFeedbackKey($status) {
 }
 
 function Get-ClaudeQuotaRetryText($obj, [DateTime]$utcNow) {
-    if (-not $obj -or $obj.errorCode -ne "HTTP_429") { return "" }
+    if (-not $obj -or $obj.errorCode -notin @("HTTP_429", "HTTP_503")) { return "" }
     $until = 0L
     if (-not [long]::TryParse([string]$obj.retryAfterUntil, [ref]$until)) { return "" }
     $nowMs = ([DateTimeOffset]$utcNow).ToUnixTimeMilliseconds()
@@ -4405,6 +4419,7 @@ function Show-ClaudeQuotaRetryFeedback($obj, [DateTime]$utcNow) {
     if ($script:currentBubblePanel -ne "claude" -or -not $script:isBubbleOpen) { return $false }
     $text = Get-ClaudeQuotaRetryText $obj $utcNow
     if (-not $text) { return $false }
+    $script:claudeLocalCooldown = $false
     $script:claudeRetryFeedbackUntil = $utcNow.AddSeconds(3)
     Set-BubbleFeedbackText $ClaudeRetryFeedbackText $ClaudeUpdatedText $text
     return $true
@@ -4420,7 +4435,12 @@ function Update-BubbleActionFeedback([DateTime]$utcNow) {
     }
     if ($script:claudeRetryFeedbackUntil) {
         $text = if ($utcNow -lt $script:claudeRetryFeedbackUntil -and $script:currentBubblePanel -eq "claude" -and $script:isBubbleOpen) {
-            Get-ClaudeQuotaRetryText $script:lastClaudeQuotaObj $utcNow
+            $retry = Get-ClaudeQuotaRetryText $script:lastClaudeQuotaObj $utcNow
+            if ($retry) { $retry }
+            elseif ($script:claudeLocalCooldown) {
+                $seconds = [Math]::Ceiling(($script:claudeRetryFeedbackUntil - $utcNow).TotalSeconds)
+                "冷却 ${seconds}s"
+            }
         } else { "" }
         if (-not $text) { $script:claudeRetryFeedbackUntil = $null }
         Set-BubbleFeedbackText $ClaudeRetryFeedbackText $ClaudeUpdatedText $text
@@ -5615,7 +5635,7 @@ function Update-QuotaColors {
     }
 }
 
-function Apply-QuotaObject($qObj) {
+function Apply-QuotaObject($qObj, [switch]$FromDisk) {
     if (-not $qObj) { return }
     $script:refreshingUntil = [DateTime]::MinValue
     Set-RefreshButtonBusy $RefreshQuotaBtn $false
@@ -5623,7 +5643,20 @@ function Apply-QuotaObject($qObj) {
         if ($script:showProResetRow) { $QuotaResetNotice.Text = "请求失败" } elseif ($ShortReset) { $ShortReset.Text = "请求失败" }
         return
     }
-    $script:lastQuotaObject = $qObj
+    $invalidSnapshot = $false
+    if ($FromDisk -or $null -ne $qObj.observedAt) {
+        try {
+            $observed = if ([string]$qObj.observedAt -match '^\d+(\.\d+)?$') {
+                [DateTimeOffset]::FromUnixTimeMilliseconds([long][double]$qObj.observedAt)
+            } else { [DateTimeOffset]::Parse([string]$qObj.observedAt) }
+            $age = [DateTimeOffset]::UtcNow - $observed
+            $invalidSnapshot = $age.TotalDays -gt 7 -or $age.TotalSeconds -lt -2
+        } catch { $invalidSnapshot = $true }
+    }
+    if ($invalidSnapshot) {
+        $qObj = @{ windows = @() }
+        $script:lastQuotaObject = $null
+    } else { $script:lastQuotaObject = $qObj }
     try {
         $label = if ($qObj.planLabel) { [string]$qObj.planLabel } else { "" }
         if ($label -and $label -ne "离线快照") {
@@ -5636,13 +5669,10 @@ function Apply-QuotaObject($qObj) {
         $nowEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 
         $QuotaResetNotice.Text = ""
-        if ($qObj.observedAt) {
+        if ($invalidSnapshot) { $QuotaResetNotice.Text = "等待更新" }
+        elseif ($qObj.observedAt) {
             try {
-                $obs = if ([string]$qObj.observedAt -match '^\d+(\.\d+)?$') {
-                    [DateTimeOffset]::FromUnixTimeMilliseconds([long][double]$qObj.observedAt)
-                } else {
-                    [DateTimeOffset]::Parse([string]$qObj.observedAt)
-                }
+                $obs = $observed
                 $ageMin = ([DateTimeOffset]::UtcNow - $obs).TotalMinutes
                 if ($ageMin -lt 1.5) {
                     $QuotaResetNotice.Text = "刚刚更新"
@@ -5673,8 +5703,8 @@ function Apply-QuotaObject($qObj) {
                 $used = if ($null -ne $w.used) { [double]$w.used } elseif ($null -ne $w.usedPercent) { [double]$w.usedPercent } else { 0.0 }
 
                 if ($resetsAt -gt 0 -and $nowEpoch -ge $resetsAt) {
-                    $rem = 100
-                    $resetText = "已重置"
+                    $rem = $null
+                    $resetText = "待刷新"
                 } else {
                     $rem = if ($null -ne $w.remaining) { [int]$w.remaining } elseif ($null -ne $w.remainingPercent) { [int]$w.remainingPercent } else { [Math]::Max(0, [Math]::Min(100, [int][Math]::Round(100.0 - $used))) }
                     $resetText = Format-ResetCountdown $resetsAt
@@ -5697,7 +5727,7 @@ function Apply-QuotaObject($qObj) {
             }
         }
 
-        $script:showProResetRow = $isPro -and
+        $script:showProResetRow = $singlePro -and
             $null -eq $script:lastShortRemaining -and $null -ne $script:lastWeekRemaining
         $showClock = $false
         if ($script:showProResetRow) {
@@ -5739,7 +5769,7 @@ function Read-InitialQuotaSnapshot {
             $raw = Get-Content $RuntimeQuotaPath -Raw -Encoding UTF8 -ErrorAction Stop
             $q = $raw | ConvertFrom-Json -ErrorAction Stop
             if ($q -and $q.windows) {
-                Apply-QuotaObject $q
+                Apply-QuotaObject $q -FromDisk
             }
         } catch {
             Log-Throttled "ReadQuotaSnapshot" "读取初始额度快照失败：$($_.Exception.Message)" 30
@@ -5751,7 +5781,7 @@ function Request-QuotaRefresh {
     $now = [DateTime]::UtcNow
     if ($script:refreshingUntil -gt $now) { return }
     try {
-        [System.IO.File]::WriteAllText($RefreshFlagPath, ([DateTimeOffset]::new($now)).ToUnixTimeMilliseconds().ToString(), [System.Text.Encoding]::UTF8)
+        [System.IO.File]::WriteAllText($RefreshFlagPath, [Guid]::NewGuid().ToString('N'), [System.Text.Encoding]::UTF8)
         $script:refreshingUntil = $now.AddSeconds(14.0)
         Set-RefreshButtonBusy $RefreshQuotaBtn $true
         if ($script:showProResetRow) {
@@ -5821,7 +5851,7 @@ function Request-BalanceRefresh([switch]$Silent) {
     }
 
     try {
-        [System.IO.File]::WriteAllText($RefreshBalanceFlagPath, [DateTime]::UtcNow.Ticks.ToString(), [System.Text.Encoding]::UTF8)
+        [System.IO.File]::WriteAllText($RefreshBalanceFlagPath, [Guid]::NewGuid().ToString('N'), [System.Text.Encoding]::UTF8)
         $script:lastBalanceRefreshRequestTime = $now
         if (-not $Silent) {
             $script:balanceRequestTimeout = $now.AddSeconds(15.0)
@@ -6547,18 +6577,19 @@ function Request-ClaudeQuotaRefresh([switch]$Silent) {
         Apply-ClaudeQuotaObject @{ ok = $false; status = "disabled"; layoutMode = "empty" }
         return
     }
-    if (-not $Silent -and $script:lastClaudeQuotaObj.errorCode -eq "HTTP_429" -and (Show-ClaudeQuotaRetryFeedback $script:lastClaudeQuotaObj $now)) { return }
+    if (-not $Silent -and $script:lastClaudeQuotaObj.errorCode -in @("HTTP_429", "HTTP_503") -and (Show-ClaudeQuotaRetryFeedback $script:lastClaudeQuotaObj $now)) { return }
     if ($script:claudeQuotaRequestTimeout -and $now -le $script:claudeQuotaRequestTimeout) { return }
     $span = ($now - $script:lastClaudeQuotaRefreshAt).TotalSeconds
     if ($span -lt 5.0) {
         if (-not $Silent -and $ClaudeUpdatedText) {
-            $rem = [int][Math]::Ceiling(5.0 - $span)
-            $ClaudeUpdatedText.Text = "冷却 ${rem}s"
+            $script:claudeLocalCooldown = $true
+            $script:claudeRetryFeedbackUntil = $script:lastClaudeQuotaRefreshAt.AddSeconds(5)
+            Update-BubbleActionFeedback $now
         }
         return
     }
     try {
-        [System.IO.File]::WriteAllText($RefreshClaudeQuotaFlagPath, [DateTime]::UtcNow.Ticks.ToString(), [System.Text.Encoding]::UTF8)
+        [System.IO.File]::WriteAllText($RefreshClaudeQuotaFlagPath, [Guid]::NewGuid().ToString('N'), [System.Text.Encoding]::UTF8)
         $script:lastClaudeQuotaRefreshAt = $now
         if (-not $Silent) {
             $script:claudeQuotaRequestTimeout = $now.AddSeconds(15.0)
@@ -6613,7 +6644,7 @@ function Build-ClaudeQuotaFooterText($obj) {
 function Apply-ClaudeQuotaObject($obj) {
     if (-not $ClaudeQuotaPanel) { return }
     $script:lastClaudeQuotaObj = $obj
-    if ($script:claudeQuotaRequestTimeout -and $obj.errorCode -eq "HTTP_429") {
+    if ($script:claudeQuotaRequestTimeout -and $obj.errorCode -in @("HTTP_429", "HTTP_503")) {
         [void](Show-ClaudeQuotaRetryFeedback $obj ([DateTime]::UtcNow))
     }
     $script:claudeQuotaRequestTimeout = $null
@@ -6674,8 +6705,14 @@ function Apply-ClaudeQuotaObject($obj) {
             "rate_limited" {
                 $chipText = "限流退避"
                 $titleText = "请求过于频繁"
-                $subText = "已自动进入冷却，稍后将自动重试"
+                $retry = Get-ClaudeQuotaRetryText $obj ([DateTime]::UtcNow)
+                $subText = if ($retry) { "预计$retry" } else { "已自动进入冷却，稍后将自动重试" }
                 $footText = "为保护账号频率限制，暂不连续重试"
+                if ($obj.errorCode -eq "HTTP_503") {
+                    $chipText = "稍后重试"
+                    $titleText = "Claude 服务暂时不可用"
+                    $footText = "服务恢复后自动更新额度"
+                }
                 $ribbonBrush = $warnAmber
             }
             "error" {
@@ -7408,32 +7445,31 @@ function Get-AgentWindowMatchScore([string]$sourceKey, [string]$processName, [st
     if ($t -eq 'agentpet' -and $p -in @('powershell', 'pwsh', 'wscript')) { return 0 }
 
     $score = 0
-    $isTerminalOrEditor = $p -in @("windowsterminal", "pwsh", "powershell", "cmd", "wezterm-gui", "alacritty", "code", "code - insiders", "cursor", "windsurf", "conhost", "mintty", "warp", "tabby")
+    $isTerminal = $p -in @("windowsterminal", "pwsh", "powershell", "cmd", "wezterm-gui", "alacritty", "conhost", "mintty", "warp", "tabby")
     $isBrowser = $p -in @("msedge", "chrome", "firefox", "brave", "opera", "vivaldi")
     switch ($sourceKey) {
         "antigravity" {
             if ($p -eq "antigravity") { $score += 120 }
             elseif ($p -match '^antigravity[-_ ]') { $score += 95 }
-            if (($score -gt 0 -or $isTerminalOrEditor) -and $t -match '\bantigravity\b') { $score += 80 }
+            if (($score -gt 0 -or $isTerminal) -and $t -match '^(?:.*\s[-—|]\s)?antigravity(?:$|\s+[-—|:])') { $score += 80 }
         }
         "codex" {
             if ($p -eq "codex") { $score += 120 }
             elseif ($p -match '^codex[-_ ]') { $score += 95 }
             elseif ($p -eq "chatgpt" -and ($exePath -match '(?:^|\\)openai\.codex(?:[_.\-\\]|$)|\\openai\\codex\\')) { $score += 120 }
-            if (($score -gt 0 -or $isTerminalOrEditor) -and $t -match '\bcodex\b') { $score += 85 }
+            if (($score -gt 0 -or $isTerminal) -and $t -match '^(?:.*\s[-—|]\s)?codex(?:$|\s+[-—|:])') { $score += 85 }
         }
         "dsh" {
             if ($p -in @("dsh", "deepseekhub", "deepseek-hub", "deepseek", "deepseek-harness", "deepseek harness")) { $score += 120 }
             elseif ($p -match '^(dsh|deepseek)[-_ ]') { $score += 95 }
-            if (($score -gt 0 -or $isTerminalOrEditor -or $isBrowser) -and $t -match '\b(dsh|deepseek\s*(hub|harness))\b') { $score += 90 }
+            if (($score -gt 0 -or $isTerminal -or $isBrowser) -and $t -match '^(?:.*\s[-—|]\s)?(?:dsh|deepseek\s*(?:hub|harness))(?:\s+[-—|]\s+(?:google chrome|microsoft edge|mozilla firefox|brave|opera|vivaldi))?$') { $score += 90 }
             if ($score -eq 0 -and $isBrowser -and $Config.DshPort -gt 0 -and $t -match "(?<![a-z0-9.-])(?:127\.0\.0\.1|localhost|\[::1\]):$([int]$Config.DshPort)(?!\d)") {
                 $score += 75
             }
         }
         "claude" {
-            if ($p -eq "claude") { $score += 120 }
-            elseif ($p -match '^claude[-_ ]') { $score += 95 }
-            if (($score -gt 0 -or $isTerminalOrEditor) -and $t -match '\bclaude\b') { $score += 80 }
+            if ($p -match '^claude[-_ ]code$') { $score += 120 }
+            if (($p -eq 'claude' -or $isTerminal) -and $t -match '^(?:[✳✻✽✶·*]\s*|.*\s[-—|]\s)?claude code(?:$|\s+[-—|:])') { $score += 100 }
         }
     }
 
@@ -9886,12 +9922,12 @@ function Poll-AgentMonitor {
     if (Test-Path $RuntimeQuotaPath) {
         try {
             $item = Get-Item $RuntimeQuotaPath -ErrorAction SilentlyContinue
-            if ($item -and $item.LastWriteTimeUtc -gt $script:lastQuotaMtime) {
+            if ($item -and $item.LastWriteTimeUtc -ne $script:lastQuotaMtime) {
                 $raw = Get-Content $RuntimeQuotaPath -Raw -Encoding UTF8 -ErrorAction Stop
                 $q = $raw | ConvertFrom-Json -ErrorAction Stop
                 if ($q) {
                     $script:lastQuotaMtime = $item.LastWriteTimeUtc
-                    Apply-QuotaObject $q
+                    Apply-QuotaObject $q -FromDisk
                 }
             }
         } catch {
@@ -9915,6 +9951,11 @@ function Poll-AgentMonitor {
             Log-Throttled "ClaudeQuotaRead" "Failed to parse runtime-claude-quota.json: $($_.Exception.Message)"
         }
     }
+    if ($script:currentBubblePanel -eq "claude" -and $script:isBubbleOpen -and
+        $script:lastClaudeQuotaObj.status -eq "rate_limited" -and $ClaudeEmptySub) {
+        $retry = Get-ClaudeQuotaRetryText $script:lastClaudeQuotaObj ([DateTime]::UtcNow)
+        $ClaudeEmptySub.Text = if ($retry) { "预计$retry" } else { "等待自动重试" }
+    }
     if ($script:claudeQuotaRequestTimeout -and ([DateTime]::UtcNow -ge $script:claudeQuotaRequestTimeout)) {
         $script:claudeQuotaRequestTimeout = $null
         Set-RefreshButtonBusy $RefreshClaudeQuotaBtn $false
@@ -9927,7 +9968,7 @@ function Poll-AgentMonitor {
     if (Test-Path $RuntimeBalancePath) {
         try {
             $item = Get-Item $RuntimeBalancePath -ErrorAction SilentlyContinue
-            if ($item -and $item.LastWriteTimeUtc -gt $script:lastBalanceMtime) {
+            if ($item -and $item.LastWriteTimeUtc -ne $script:lastBalanceMtime) {
                 $raw = Get-Content $RuntimeBalancePath -Raw -Encoding UTF8 -ErrorAction Stop
                 $b = $raw | ConvertFrom-Json -ErrorAction Stop
                 if ($b) {
@@ -9958,7 +9999,7 @@ function Poll-AgentMonitor {
     if (Test-Path $RuntimeStatusPath) {
         try {
             $item = Get-Item $RuntimeStatusPath -ErrorAction SilentlyContinue
-            if ($item -and $item.LastWriteTimeUtc -gt $script:lastStatusMtime) {
+            if ($item -and $item.LastWriteTimeUtc -ne $script:lastStatusMtime) {
                 $raw = Get-Content $RuntimeStatusPath -Raw -Encoding UTF8 -ErrorAction Stop
                 $st = $raw | ConvertFrom-Json -ErrorAction Stop
                 if ($st) {
@@ -10068,6 +10109,21 @@ $script:tickCounter = 0
 
 $Timer.Add_Tick({
     $now = [DateTime]::UtcNow
+    if ($script:previousUiTick -and $now -lt $script:previousUiTick) {
+        # Keep relative timeouts intact when the wall clock moves backwards.
+        $shift = $now - $script:previousUiTick
+        foreach ($key in @('refreshingUntil','balanceRequestTimeout','claudeQuotaRequestTimeout',
+            'lastBalanceRefreshRequestTime','lastClaudeQuotaRefreshAt','claudeRetryFeedbackUntil',
+            'userInspectUntil','lastInteractTime','bubbleCloseTime')) {
+            $value = Get-Variable -Scope Script -Name $key -ValueOnly -ErrorAction SilentlyContinue
+            if ($value -is [DateTime] -and $value -lt [DateTime]::MaxValue -and $value.Ticks -gt -$shift.Ticks) {
+                Set-Variable -Scope Script -Name $key -Value ($value + $shift)
+            }
+        }
+        if ($script:balanceRequestStartedMs) { $script:balanceRequestStartedMs += [long]$shift.TotalMilliseconds }
+        if ($script:lastStatusHeartbeatMs) { $script:lastStatusHeartbeatMs += [long]$shift.TotalMilliseconds }
+    }
+    $script:previousUiTick = $now
     $script:tickCounter++
 
     # 0.0 Check graceful stop flag from stop-agent.ps1 (with freshness & startup timestamp guard)

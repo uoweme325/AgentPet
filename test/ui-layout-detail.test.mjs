@@ -2266,6 +2266,14 @@ try {
         }
     }
 
+    $epoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $expired = @{ id='fiveHour'; resetsAt=$epoch-2; remaining=12 }
+    Apply-QuotaObject @{ ok=$true; observedAt=$epoch*1000; windows=@($expired) } -FromDisk
+    if ($null -ne $script:lastShortRemaining -or $ShortReset.Text -ne '待刷新') { throw 'Expired quota inferred as full' }
+    foreach ($stamp in @($null, 'bad', (($epoch-691200)*1000), (($epoch+3600)*1000))) {
+        Apply-QuotaObject @{ ok=$true; observedAt=$stamp; planLabel='Pro'; windows=@(@{id='weekly';remaining=90}) } -FromDisk
+        if ($script:lastQuotaObject -or $QuotaPlanText.Text -or $null -ne $script:lastWeekRemaining -or $QuotaResetNotice.Text -ne '等待更新') { throw 'Invalid disk snapshot shown' }
+    }
     # Case 25: colors as applied to WPF controls, text equivalents, and quota row geometry.
     $batchTwoReadability = [ordered]@{ colors = @(); alerts = @(); fullText = @(); stamps = @(); lineartStamps = @(); stampMenuSync = $null; progress = @() }
     $statusDeadline = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 7400

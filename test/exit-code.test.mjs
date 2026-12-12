@@ -88,6 +88,43 @@ function runInjectedScenario({ label, baseFile, targetPattern, replacePattern, e
 }
 
 try {
+  for (const failure of ["throw Error('import-failure')", "Promise.reject(Error('import-failure'))"]) {
+    const child = spawnSync(nodeExe, ['--input-type=module', '-e',
+      'import ' + JSON.stringify(monitorFileUrl) + '; ' + failure], { encoding: 'utf8', timeout: 10000 });
+    assert.equal(child.status, 1, child.stderr);
+    assert.match(child.stderr, /import-failure/);
+  }
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'pet-exit-'));
+  const runtime = path.join(scratch, 'runtime');
+  try {
+    fs.mkdirSync(runtime);
+    for (const file of ['claude-session.mjs', 'claude-quota.mjs']) {
+      fs.copyFileSync(path.join(repoRoot, 'runtime', file), path.join(runtime, file));
+    }
+    const entry = path.join(runtime, 'agent-monitor.mjs');
+    const source = fs.readFileSync(path.join(repoRoot, 'runtime', 'agent-monitor.mjs'), 'utf8');
+    assert.ok(source.includes('  monitor.start();'));
+    const pidFile = path.join(runtime, 'monitor.pid');
+    for (const mode of ['SIGINT', 'SIGTERM', 'foreign', 'fatal']) {
+      // Use the daemon's own handlers on Windows without starting real agent scans.
+      const probe = "if (JSON.parse(fs.readFileSync(monPidPath)).pid !== process.pid) throw Error('missing pid');\n" +
+        "for (const sig of ['SIGTERM','SIGINT']) if (process.listenerCount(sig) !== 1) throw Error('duplicate handler');\n" +
+        (mode === 'foreign' ? "fs.writeFileSync(monPidPath, JSON.stringify({pid:process.ppid}));" : '') +
+        (mode === 'fatal' ? "throw Error('daemon-failure')" : "process.emit('" + (mode === 'foreign' ? 'SIGTERM' : mode) + "')");
+      fs.writeFileSync(entry, source.replace('  monitor.start();', () => probe));
+      const child = spawnSync(nodeExe, [entry, '--parent-pid', String(process.pid)], { encoding: 'utf8', timeout: 10000 });
+      assert.equal(child.status, mode === 'fatal' ? 1 : 0, child.stderr);
+      if (mode === 'fatal') assert.match(child.stderr, /daemon-failure/);
+      if (mode === 'foreign') {
+        assert.equal(JSON.parse(fs.readFileSync(pidFile)).pid, process.pid);
+        fs.unlinkSync(pidFile);
+      } else assert.ok(!fs.existsSync(pidFile), mode);
+    }
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+  console.log('[PASS] Import errors, daemon signals, fatal exit and PID ownership');
+
   // 场景 1: 两个测试原样运行 → exit 0, 有成功输出
   runInjectedScenario({
     label: '1. balance-stale.test.mjs 原样运行',

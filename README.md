@@ -31,10 +31,10 @@ AgentPet 是一款 Windows 桌宠，支持联动 **Antigravity（反重力）、
 
 ## 🚀 下载与使用
 
-前往 [v2.0.1 发布页](https://github.com/uoweme325/AgentPet/releases/tag/v2.0.1) 下载：
+前往 [v2.0.2 发布页](https://github.com/uoweme325/AgentPet/releases/tag/v2.0.2) 下载：
 
-- **日常使用**：[Windows 便携版](https://github.com/uoweme325/AgentPet/releases/download/v2.0.1/AgentPet_v2.0.1.zip)
-- **源码与测试**：[源码与测试包](https://github.com/uoweme325/AgentPet/releases/download/v2.0.1/AgentPet-v2.0.1-GitHub.zip)
+- **日常使用**：[Windows 便携版](https://github.com/uoweme325/AgentPet/releases/download/v2.0.2/AgentPet_v2.0.2.zip)
+- **源码与测试**：[源码与测试包](https://github.com/uoweme325/AgentPet/releases/download/v2.0.2/AgentPet-v2.0.2-GitHub.zip)
 
 解压后双击 **`启动 AgentPet.bat`**。需要桌面快捷方式时，运行 **`创建桌面快捷方式.bat`**。
 
@@ -49,6 +49,30 @@ AgentPet 是一款 Windows 桌宠，支持联动 **Antigravity（反重力）、
 ### DSH 审批提醒
 
 DSH 发出权限请求时，桌宠显示「等待确认」。如果会话一直没有决定或结束事件，提醒会在请求发出 30 分钟后自动收起。这个期限只影响桌宠的提醒，审批本身仍由 DSH 管理。
+
+## 🐾 v2.0.2 · 提醒更及时，运行更轻快
+
+### 🔔 工作状态与提醒
+
+- 修复同时打开多个 Claude Code 会话时，部分提问和确认请求可能被遗漏的问题。
+- 修复 Claude Code 连续提出相同问题时，桌宠可能不会再次提醒的问题。
+- 优化点击气泡切换窗口的准确性，减少误打开其他应用或网页的情况。
+
+### 📊 额度与余额
+
+- 优化 Claude Code 切换账号后的额度刷新，新账号不再沿用旧账号的刷新等待时间。
+- 优化手动刷新提示，暂时无法刷新时显示剩余等待时间。
+- 修复 Codex 额度过期后仍显示旧数据，或错误显示为 100% 的问题。
+- 修复调整电脑系统时间后，额度与余额刷新可能失效的问题。
+
+### ⚡ 性能与稳定性
+
+- 优化多会话下的日志读取，减少后台资源占用。
+- 减少重复读取配置文件，提升运行效率。
+- 改善配置文件损坏时的恢复机制。
+- 修复部分异常退出及后台进程清理问题。
+
+[查看 v2.0.2 发布说明与校验文件](https://github.com/uoweme325/AgentPet/releases/tag/v2.0.2)
 
 ## 📝 v2.0.1 更新日志
 

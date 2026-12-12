@@ -147,6 +147,11 @@ try {
     assert.equal(afterError?.completion, undefined, 'failed request is not task completion');
   }
 
+  const first = event('assistant', -5000, [question]);
+  const repeat = event('assistant', -1000, [{ ...question, id: 'repeat' }]);
+  assert.ok(replay(first).questionId);
+  assert.equal(replay(first).questionId, replay(first).questionId);
+  assert.notEqual(replay(first).questionId, replay(first, event('user', -2000, [result(question.id)]), repeat).questionId);
   const olderQuestion = event('assistant', -301_000, [question]);
   const progress = event('progress', -1_000);
   assert.equal(replay(olderQuestion, progress), null, 'fresh progress must not revive an expired request');
@@ -217,6 +222,24 @@ try {
   assert.equal(cacheMon.check(baseNow + 2_500)?.at, baseNow + 2_500, 'clamp uses the current clock until the event time');
   assert.equal(cacheMon.check(baseNow + 4_001)?.at, baseNow + 4_000);
 
+  const emptyRoot = path.join(tempRoot, 'empty-cache');
+  const idle = new ClaudeSessionMonitor({ projectsDir: emptyRoot });
+  assert.equal(idle.check(baseNow), null);
+  fs.mkdirSync(path.join(emptyRoot, 'p'), { recursive: true });
+  writeSession(path.join(emptyRoot, 'p', 'new.jsonl'), [event('assistant', 0, [question])]);
+  assert.equal(idle.check(baseNow + 2999), null);
+  assert.equal(idle.lastDirScanAt, baseNow);
+  assert.equal(idle.check(baseNow + 3000)?.state, 'waiting');
+
+  const crowded = path.join(path.dirname(cacheRoot), 'crowded');
+  fs.mkdirSync(path.join(crowded, 'p'), { recursive: true });
+  for (let i = 0; i < 15; i++) {
+    writeSession(path.join(crowded, 'p', i + '.jsonl'), [event('assistant', 0, [read])], baseNow);
+  }
+  const busy = new ClaudeSessionMonitor({ projectsDir: crowded });
+  busy.check(baseNow + 4000);
+  assert.equal(busy.overflowChecks.size, 7);
+  for (const meta of busy.overflowChecks.values()) assert.equal(meta.recheckAt, Infinity);
   const boundedMon = new ClaudeSessionMonitor({ projectsDir: cacheRoot });
   for (let i = 0; i < 7; i++) {
     writeSession(path.join(cacheProject, `newer-${i}.jsonl`), [event('assistant', 0, [read])], baseNow + i + 1_000);
@@ -226,6 +249,15 @@ try {
   assert.ok(boundedMon.fileCache.has(cacheFile));
   writeSession(path.join(cacheProject, 'latest.jsonl'), [event('assistant', 0, [read])], baseNow + 2_000);
   boundedMon.check(baseNow + 8_000);
+  assert.equal(boundedMon.check(baseNow + 8000)?.state, 'waiting', 'keep the ninth pending question');
+  const cold = new ClaudeSessionMonitor({ projectsDir: cacheRoot });
+  assert.equal(cold.check(baseNow + 8000)?.state, 'waiting', 'discover older prompts at startup');
+  writeSession(cacheFile, [event('assistant', 0, [plan])]);
+  assert.equal(boundedMon.check(baseNow + 8100)?.state, 'approval');
+  writeSession(cacheFile, [event('assistant', 0, [plan]), event('user', 8200, [result(plan.id)])]);
+  assert.equal(boundedMon.check(baseNow + 8300)?.state, 'working');
+  writeSession(path.join(cacheProject, 'future.jsonl'), [event('assistant', 0, [plan])], baseNow + 86400000);
+  assert.equal(cold.check(baseNow + 11100)?.state, 'working');
   assert.equal(boundedMon.fileCache.size, 8, 'cache is bounded by current candidates');
   assert.ok(!boundedMon.fileCache.has(cacheFile), 'fallen out candidate is evicted');
   fs.renameSync(cacheProject, path.join(tempRoot, 'moved-project'));

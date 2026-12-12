@@ -1,16 +1,25 @@
-## v2.0.1 更新内容
+## 🐾 v2.0.2 · 提醒更及时，运行更轻快
 
-- **并行工作气泡更紧凑**。三个或更多助手同时活跃时，工作气泡使用图标。在 100% 字号下，图标统一为 14×14。两个来源时仍显示完整名称。
-- **工作详情补上 Claude Code**。悬停查看来源时，可以看到 Claude Code 的状态和会话数。
-- **项目页同步工作预览**。五个角色均可切换四来源单行图标与双来源全名，并体验两种印章。
+### 🔔 工作状态与提醒
+
+- 修复同时打开多个 Claude Code 会话时，部分提问和确认请求可能被遗漏的问题。
+- 修复 Claude Code 连续提出相同问题时，桌宠可能不会再次提醒的问题。
+- 优化点击气泡切换窗口的准确性，减少误打开其他应用或网页的情况。
+
+### 📊 额度与余额
+
+- 优化 Claude Code 切换账号后的额度刷新，新账号不再沿用旧账号的刷新等待时间。
+- 优化手动刷新提示，暂时无法刷新时显示剩余等待时间。
+- 修复 Codex 额度过期后仍显示旧数据，或错误显示为 100% 的问题。
+- 修复调整电脑系统时间后，额度与余额刷新可能失效的问题。
+
+### ⚡ 性能与稳定性
+
+- 优化多会话下的日志读取，减少后台资源占用。
+- 减少重复读取配置文件，提升运行效率。
+- 改善配置文件损坏时的恢复机制。
+- 修复部分异常退出及后台进程清理问题。
 
 ### 运行环境
 
 - 推荐使用 **Node.js 24 LTS**。如使用 Node.js 22，建议 22.15.0 或更新的 22.x。
-
-### 下载
-
-| 用途 | 文件 | 校验 |
-| --- | --- | --- |
-| Windows 便携版 | [AgentPet_v2.0.1.zip](https://github.com/uoweme325/AgentPet/releases/download/v2.0.1/AgentPet_v2.0.1.zip) | [SHA-256](https://github.com/uoweme325/AgentPet/releases/download/v2.0.1/AgentPet_v2.0.1.zip.sha256) |
-| 源码与测试 | [AgentPet-v2.0.1-GitHub.zip](https://github.com/uoweme325/AgentPet/releases/download/v2.0.1/AgentPet-v2.0.1-GitHub.zip) | [SHA-256](https://github.com/uoweme325/AgentPet/releases/download/v2.0.1/AgentPet-v2.0.1-GitHub.zip.sha256) |

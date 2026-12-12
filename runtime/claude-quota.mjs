@@ -242,6 +242,8 @@ export class ClaudeQuotaPoller {
     this.retryAfterUntil = 0;
     this.backoffIndex = -1;
     this.activeFingerprint = '';
+    this.accountDeadlines = new Map();
+    this.serviceDeadline = 0;
     this.cachedData = null;
     this.lastPublishedKey = '';
   }
@@ -256,6 +258,18 @@ export class ClaudeQuotaPoller {
     }
     this.lastPublishedKey = key;
     this.onChange(payload);
+  }
+
+  shiftClock(delta) {
+    this.lastAttemptAt += delta;
+    for (const [key, until] of this.accountDeadlines) this.accountDeadlines.set(key, until + delta);
+    if (this.serviceDeadline) this.serviceDeadline += delta;
+    if (this.retryAfterUntil) {
+      this.retryAfterUntil += delta;
+      if (this.activeFingerprint && this.retryAfterUntil > this.nowFn()) {
+        this.publishRateLimited(this.nowFn(), this.cachedData?.planLabel || '');
+      }
+    }
   }
 
   clearCache() {
@@ -287,8 +301,16 @@ export class ClaudeQuotaPoller {
         observedAt: now
       }));
     } else if (cred.fingerprint !== this.activeFingerprint) {
+      for (const [key, deadline] of this.accountDeadlines) {
+        if (deadline <= now) this.accountDeadlines.delete(key);
+      }
       this.activeFingerprint = cred.fingerprint;
+      this.retryAfterUntil = Math.max(this.serviceDeadline, this.accountDeadlines.get(cred.fingerprint) || 0);
       this.lastAttemptAt = -Infinity;
+      if (this.retryAfterUntil > now) {
+        this.publishRateLimited(now, cred.planLabel);
+        return cred;
+      }
       this.emit(buildClaudeQuotaStatus({
         status: 'refreshing',
         planLabel: cred.planLabel,
@@ -300,8 +322,10 @@ export class ClaudeQuotaPoller {
 
   publishRateLimited(now, planLabel) {
     const retryAfterUntil = this.retryAfterUntil;
+    const serviceUnavailable = this.serviceDeadline > now;
+    const errorCode = serviceUnavailable ? 'HTTP_503' : 'HTTP_429';
     if (this.cachedData && (now - this.cachedData.fetchedAt <= this.staleMs)) {
-      this.cachedData = { ...this.cachedData, status: 'stale', errorCode: 'HTTP_429', observedAt: now };
+      this.cachedData = { ...this.cachedData, status: 'stale', errorCode, observedAt: now };
       this.emit({ ...this.cachedData, retryAfterUntil });
       return;
     }
@@ -309,8 +333,8 @@ export class ClaudeQuotaPoller {
     const status = buildClaudeQuotaStatus({
       status: 'rate_limited',
       planLabel,
-      errorCode: 'HTTP_429',
-      message: '请求过于频繁，稍后自动重试',
+      errorCode,
+      message: serviceUnavailable ? '服务暂时不可用，稍后自动重试' : '请求过于频繁，稍后自动重试',
       observedAt: now
     });
     this.emit({ ...status, retryAfterUntil });
@@ -347,7 +371,8 @@ export class ClaudeQuotaPoller {
       this.invalidate('CONFIG_ENABLED');
     }
 
-    // Watch for sign-in changes even before the first successful request.
+    // Manual refresh must acknowledge even an unchanged sign-in error.
+    if (force) this.lastPublishedKey = '';
     if (!this.readCurrentCredentials(now).ok) return;
 
     // 10-minute staleness marking when cached ok data ages out
@@ -426,11 +451,13 @@ export class ClaudeQuotaPoller {
         return;
       }
 
-      if (res.status === 429) {
+      const headerWait = parseRetryAfterMs(res.headers?.get?.('retry-after'), doneNow);
+      if (res.status === 429 || (res.status === 503 && headerWait > 0)) {
         this.backoffIndex = Math.min(this.backoffIndex + 1, this.backoffMs.length - 1);
-        const headerWait = parseRetryAfterMs(res.headers?.get?.('retry-after'), doneNow);
         const waitMs = Math.max(headerWait, this.backoffMs[this.backoffIndex]);
         this.retryAfterUntil = doneNow + waitMs;
+        if (res.status === 503) this.serviceDeadline = this.retryAfterUntil;
+        else this.accountDeadlines.set(cred.fingerprint, this.retryAfterUntil);
 
         this.publishRateLimited(doneNow, cred.planLabel);
         return;

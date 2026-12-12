@@ -168,6 +168,9 @@ $results.scores = @{
     codexTerm  = Get-AgentWindowMatchScore 'codex' 'WindowsTerminal' 'PowerShell 7' ''
     codexNamed = Get-AgentWindowMatchScore 'codex' 'WindowsTerminal' 'Codex - Windows Terminal' ''
     claudeTerm = Get-AgentWindowMatchScore 'claude' 'WindowsTerminal' 'PowerShell Dev Logs' ''
+    desktopClaude = Get-AgentWindowMatchScore 'claude' 'Claude' 'Claude' ''
+    editorFile = Get-AgentWindowMatchScore 'codex' 'Code' 'codex.md - Visual Studio Code' ''
+    docsPage = Get-AgentWindowMatchScore 'dsh' 'Chrome' 'GitHub - DeepSeek Harness documentation' ''
     claudeNamed = Get-AgentWindowMatchScore 'claude' 'WindowsTerminal' 'Claude Code - project' ''
     dshApp     = Get-AgentWindowMatchScore 'dsh' 'DeepSeekHub' 'DeepSeek Hub' ''
     dshHarness = Get-AgentWindowMatchScore 'dsh' 'DeepSeek Harness' '有什么任务最消耗token — DeepSeek Harness' ''
@@ -232,6 +235,13 @@ $results.cycleQuoteOnly = @(
         @{ BubbleMode = 'deepseek'; DeepSeekBalanceEnabled = $false } | ConvertTo-Json | Set-Content -LiteralPath $ConfigPath -Encoding UTF8
         Load-Config
         $results.legacyDisabledDefault = $Config.BubbleMode
+        function Write-PetLog($text) {}
+        try {
+            [IO.File]::Copy($ConfigPath, $ConfigBakPath)
+            [IO.File]::WriteAllText($ConfigPath, '{"DeepSeekBalanceEnabled":"false"}')
+            Load-Config
+            if ($Config.DeepSeekBalanceEnabled -or !$Config.ClaudeQuotaEnabled) { throw 'Invalid primary bypassed backup' }
+        } finally { [IO.File]::Delete($ConfigBakPath) }
         $Config.DeepSeekBalanceEnabled = $true
         $Config.BubbleMode = 'deepseek'
         $script:agentBusy = $true
@@ -368,6 +378,14 @@ try {
     $script:currentBubblePanel = 'claude'
     $testWindow.FindName('ClaudePlanBadge').Visibility = 'Collapsed'
     $testWindow.FindName('ClaudeStatusChip').Visibility = 'Visible'
+    $script:lastClaudeQuotaObj = @{ ok = $true }
+    $script:lastClaudeQuotaRefreshAt = [DateTime]::UtcNow
+    Request-ClaudeQuotaRefresh
+    Update-BubbleActionFeedback $script:lastClaudeQuotaRefreshAt.AddSeconds(3)
+    $results.cooldownText = $ClaudeRetryFeedbackText.Text
+    Update-BubbleActionFeedback $script:lastClaudeQuotaRefreshAt.AddSeconds(5)
+    $results.cooldownRestored = ($ClaudeUpdatedText.Text -eq '缓存' -and $ClaudeUpdatedText.Opacity -eq 1 -and -not $ClaudeRetryFeedbackText.Text)
+    $script:lastClaudeQuotaObj = @{ errorCode = 'HTTP_429'; retryAfterUntil = ([DateTimeOffset]$time).ToUnixTimeMilliseconds() + 118000 }
     $testWindow.FindName('ClaudeStatusChipText').Text = '限流退避'
     $ClaudeUpdatedText.Text = ''
     $beforeEmpty = Read-BubbleBounds
@@ -446,6 +464,9 @@ assert.equal(data.scores.chatgptOnly, 0, 'Standalone ChatGPT desktop app must no
 assert.equal(data.scores.codexOtherDir, 0, 'Unrelated exe under D:\\codex must not match codex');
 assert.equal(data.scores.codexTerm, 0, 'generic terminal does not identify Codex');
 assert.ok(data.scores.claudeNamed > 0);
+assert.equal(data.scores.desktopClaude, 0);
+assert.equal(data.scores.editorFile, 0);
+assert.equal(data.scores.docsPage, 0);
 assert.equal(data.scores.claudeTerm, 0, 'generic terminal does not identify Claude Code');
 assert.ok(data.scores.dshApp >= 120);
 assert.ok(data.scores.dshHarness >= 120, 'DeepSeek Harness desktop exe must match dsh');
@@ -476,6 +497,8 @@ assert.equal(data.taskSourceFilter.codexOff, false);
 assert.equal(data.taskSourceFilter.claudeOff, false);
 assert.equal(data.taskSourceFilter.dshStillOn, true);
 assert.deepEqual(data.workFeedback, { unchanged: true, visible: true, restored: true, changedSourceClears: true });
+assert.equal(data.cooldownText, '冷却 2s');
+assert.equal(data.cooldownRestored, true);
 assert.deepEqual(data.claudeFeedback, { unchanged: true, text: '2分后重试', visible: true, noRefreshFlag: true, restored: true, changedPanelClears: true, emptyUnchanged: true });
 
 console.log('PASS: utility-features.test.mjs (auto-start, semver/update, focus-window, cycle & WPF feedback geometry verified)');

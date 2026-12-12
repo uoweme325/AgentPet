@@ -141,6 +141,14 @@ async function runTests() {
     assert.equal(events.at(-1).status, 'unauthenticated');
     assert.equal(events.at(-1).ok, false);
 
+    const missingCount = events.length;
+    poller.checkTrigger();
+    assert.equal(events.length, missingCount);
+    poller.checkTrigger({ force: true });
+    assert.equal(events.length, missingCount + 1);
+    assert.equal(events.at(-1).status, 'unauthenticated');
+    assert.equal(requestCount, 0);
+
     // Case B: Expired local credentials -> expired, ZERO HTTP requests
     writeCreds(credDir, {
       claudeAiOauth: {
@@ -236,7 +244,7 @@ async function runTests() {
       }
     });
     nextResponse = { status: 500, body: { error: 'server error' } };
-    nowMs += 120_000;
+    nowMs += 1000;
     await poller.poll(true);
     assert.equal(requestCount, 4);
     assert.equal(events.at(-1).ok, false, 'account switch must clear Account A cache instead of serving stale cross-account data');
@@ -343,6 +351,36 @@ async function runTests() {
     nextResponse = { status: 200, body: { seven_day: { utilization: 7 } } };
     await timeoutPoller.poll(true);
     assert.equal(timeoutEvents.at(-1).sevenDay.remainingPercent, 93);
+
+    const limits = [];
+    let calls = 0;
+    const limited = new ClaudeQuotaPoller({
+      configDir: credDir, nowFn: () => nowMs, onChange: ev => limits.push(ev),
+      fetchImpl: async () => new Response(null, {
+        status: ++calls === 1 ? 429 : 503, headers: { 'Retry-After': '120' }
+      })
+    });
+    const login = accessToken => writeCreds(credDir, { claudeAiOauth: { accessToken, expiresAt: nowMs + 3600000 } });
+    login(secretA);
+    await limited.poll(true);
+    login(secretB);
+    limited.readCurrentCredentials(nowMs);
+    login(secretA);
+    limited.checkTrigger();
+    assert.equal(calls, 1);
+    assert.equal(limits.at(-1).errorCode, 'HTTP_429');
+    login(secretB);
+    await limited.poll(true);
+    assert.equal(calls, 2);
+    login(secretA);
+    limited.checkTrigger();
+    assert.equal(limits.at(-1).status, 'rate_limited');
+    assert.equal(limits.at(-1).retryAfterUntil, nowMs + 120000);
+    login('third-test-account');
+    limited.checkTrigger();
+    assert.equal(limits.at(-1).status, 'rate_limited');
+    assert.equal(limits.at(-1).errorCode, 'HTTP_503');
+    assert.equal(calls, 2, 'service cooldown survives account changes');
 
     // Case J: Token redaction check across all emitted events and error logs.
     const serializedAll = JSON.stringify([events, raceEvents, timeoutEvents]) + '\n' + logs.join('\n');

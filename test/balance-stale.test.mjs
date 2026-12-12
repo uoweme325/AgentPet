@@ -18,6 +18,37 @@ try {
   const { AgentMonitor } = await import('../runtime/agent-monitor.mjs');
   const { dispatchRuntimeWrite } = await import('../runtime/agent-monitor.mjs');
 
+  const probe = new AgentMonitor({ isProbe: true });
+  probe.paths = { ...probe.paths, appDir: tmp };
+  const cfg = path.join(tmp, 'config.json');
+  const disabled = { CodexQuotaEnabled: false, ClaudeQuotaEnabled: false, DeepSeekBalanceEnabled: false };
+  fs.writeFileSync(cfg, 'null');
+  assert.deepEqual(probe.readPetConfig(), disabled);
+  fs.writeFileSync(cfg + '.bak', JSON.stringify({ ...disabled, Character: 'dragon' }));
+  assert.equal(probe.readPetConfig().Character, 'dragon');
+  fs.writeFileSync(cfg, JSON.stringify({ ...disabled, Character: 'claude' }));
+  assert.equal(probe.readPetConfig().Character, 'claude');
+  for (const malformed of ['{', 'null', '[]', '{"ClaudeQuotaEnabled":"false"}']) {
+    fs.writeFileSync(cfg, malformed);
+    assert.equal(probe.readPetConfig().Character, 'claude');
+    assert.equal(probe.readPetConfig().ClaudeQuotaEnabled, false);
+  }
+  fs.writeFileSync(cfg, '{}');
+  const forced = [0, 0, 0];
+  probe.pollQuota = force => { if (force) forced[0]++; };
+  probe.pollBalance = force => { if (force) forced[1]++; };
+  probe.claudeQuotaPoller = { checkTrigger({ force, enabled }) { if (force && enabled) forced[2]++; } };
+  for (const stamp of [Date.now(), Date.now() - 3600000]) {
+    for (const key of ['refreshFlag', 'refreshBalanceFlag', 'refreshClaudeQuotaFlag']) {
+      const file = probe.paths[key] = path.join(tmp, key);
+      fs.writeFileSync(file, String(stamp));
+      fs.utimesSync(file, stamp / 1000, stamp / 1000);
+    }
+    probe.checkQuotaTrigger();
+    probe.checkBalanceTrigger();
+    probe.checkClaudeQuotaTrigger();
+  }
+  assert.deepEqual(forced, [2, 2, 2]);
   const seen = [];
   let polled = false;
   const m = new AgentMonitor({ onChange: (d) => { seen.push(d.status); }, isProbe: true });
