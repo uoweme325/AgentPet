@@ -132,8 +132,8 @@ export function parseUsageWindow(win) {
 export function parseExtraUsage(extra) {
   if (!extra || typeof extra !== 'object') return null;
   const isEnabled = Boolean(extra.is_enabled);
-  const usedCents = Number(extra.used_credits);
-  const limitCents = Number(extra.monthly_limit);
+  const usedCents = typeof extra.used_credits === 'number' || (typeof extra.used_credits === 'string' && extra.used_credits.trim()) ? Number(extra.used_credits) : NaN;
+  const limitCents = typeof extra.monthly_limit === 'number' || (typeof extra.monthly_limit === 'string' && extra.monthly_limit.trim()) ? Number(extra.monthly_limit) : NaN;
   const usedUsd = Number.isFinite(usedCents) ? Math.round(usedCents) / 100 : null;
   const monthlyLimitUsd = Number.isFinite(limitCents) ? Math.round(limitCents) / 100 : null;
   return {
@@ -287,8 +287,21 @@ export class ClaudeQuotaPoller {
     if (reason) this.logError(`Claude quota invalidated: ${reason}`);
   }
 
-  readCurrentCredentials(now) {
-    const cred = readClaudeCredentials({ configDir: this.configDir, homeDir: this.homeDir, now });
+  readCurrentCredentials(now, verify = false) {
+    const opts = { configDir: this.configDir, homeDir: this.homeDir, now };
+    const file = resolveClaudeCredentialsPath(opts);
+    let key;
+    try {
+      const st = fs.statSync(file);
+      key = [file, st.ino, st.size, st.mtimeMs, st.ctimeMs].join('|');
+    } catch {}
+    const cred = !verify && key && key === this.credentialKey && now < this.checkAgain
+      ? this.lastCredential : readClaudeCredentials(opts);
+    if (cred !== this.lastCredential) {
+      this.lastCredential = {...cred,accessToken:undefined};
+      this.credentialKey = cred.ok ? key : null;
+      this.checkAgain = Math.min(now + 5000, cred.expiresAtMs ?? Infinity);
+    }
     const changed = this.activeFingerprint && (!cred.ok || cred.fingerprint !== this.activeFingerprint);
     if (changed) this.invalidate('CREDENTIAL_CHANGED');
 
@@ -376,9 +389,9 @@ export class ClaudeQuotaPoller {
     if (!this.readCurrentCredentials(now).ok) return;
 
     // 10-minute staleness marking when cached ok data ages out
-    if (this.cachedData && this.cachedData.status === 'ok' && (now - (this.cachedData.fetchedAt || 0) > this.staleMs)) {
-      this.cachedData = { ...this.cachedData, status: 'stale', observedAt: now };
-      this.emit(this.cachedData);
+    if (this.cachedData && now - this.cachedData.fetchedAt > this.staleMs) {
+      this.cachedData = null;
+      this.emit({...buildClaudeQuotaStatus({status:'unavailable',errorCode:'CACHE_EXPIRED',observedAt:now}),retryAfterUntil:this.retryAfterUntil,refreshing:force});
     }
 
     if (!force && this.retryAfterUntil > now) {
@@ -398,7 +411,7 @@ export class ClaudeQuotaPoller {
     if (this.busy || this.lastEnabled === false) return;
     const now = this.nowFn();
     if (force) this.lastPublishedKey = '';
-    const cred = this.readCurrentCredentials(now);
+    const cred = this.readCurrentCredentials(now, true);
     if (!cred.ok) {
       this.lastAttemptAt = now;
       return;
@@ -416,7 +429,7 @@ export class ClaudeQuotaPoller {
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     const responseIsCurrent = (at) => {
       if (gen !== this.generation) return false;
-      const latest = this.readCurrentCredentials(at);
+      const latest = this.readCurrentCredentials(at, true);
       return latest.ok && gen === this.generation;
     };
 

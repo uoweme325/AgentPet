@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agentpet-async-question-'));
+process.env.AGENTPET_TEST_ROOT = root;
 process.argv.push('--log-file', path.join(root, 'monitor.log'));
 const { AgentMonitor } = await import('../runtime/agent-monitor.mjs');
 const t0 = Date.now();
@@ -46,6 +47,38 @@ function reply(id, index = 0) {
 }
 
 try {
+  for (const kind of ['ag','event_msg','response_item']) {
+    const {monitor,dir,sessions}=createMonitor('split-'+kind);
+    monitor.paths.antigravity=path.join(dir,'brain');
+    const logs=path.join(monitor.paths.antigravity,'x','.system_generated','logs');
+    fs.mkdirSync(logs,{recursive:true});
+    const file=kind==='ag'?path.join(logs,'transcript.jsonl'):path.join(sessions,'rollout-split.jsonl');
+    add(file,{type:'metadata',padding:'x'.repeat(150000)});
+    const item={type:'agentMessage',phase:'final_answer',text:'complete'};
+    add(file,kind==='ag'?{type:'PLANNER_RESPONSE',status:'DONE',step_index:3,tool_calls:[{name:'ask_question',id:'q'}]}:
+      {type:kind,payload:kind==='event_msg'?{type:'item_completed',item}:{...item,type:'message',role:'assistant',status:'completed'}});
+    add(file,kind==='ag'?{type:'progress'}:{type:'event_msg',payload:{type:'token_count'}});
+    const actual=kind==='ag'?monitor.checkAntigravityTranscript(t0):monitor.checkCodex(t0);
+    assert.equal(actual?.state,kind==='ag'?'waiting':'success','first complete '+kind);
+  }
+  for (const type of ['event_msg','response_item','ag']) {
+    const {monitor,dir,sessions} = createMonitor('long-' + type);
+    const logs = path.join(dir,'brain','session','.system_generated','logs');
+    fs.mkdirSync(logs,{recursive:true});
+    monitor.paths.antigravity = path.join(dir,'brain');
+    const file = type === 'ag' ? path.join(logs,'transcript.jsonl') : path.join(sessions,'rollout-long.jsonl');
+    const item = {type:'agentMessage',phase:'final_answer',text:'x'.repeat(136*1024)};
+    add(file, type === 'ag' ? {type:'PLANNER_RESPONSE',status:'DONE',step_index:27,tool_calls:[{name:'ask_question',id:'ask'}],padding:'x'.repeat(82000)}
+      : {type,payload:type === 'event_msg' ? {type:'item_completed',item} : {...item,type:'message',role:'assistant',status:'completed'}});
+    add(file, {type:'metadata'});
+    add(file, {type:'metadata'});
+    assert.equal(type === 'ag' ? monitor.checkAntigravityTranscript(t0)?.state : monitor.checkCodex(t0)?.state, type === 'ag' ? 'waiting' : 'success', type);
+    const progress = JSON.stringify({type:'metadata',padding:'m'.repeat(220)}) + '\n';
+    fs.appendFileSync(file, progress.repeat(Math.floor(((type === 'ag' ? 64 : 128)*1024-4096)/progress.length)));
+    add(file,{type:'metadata'});
+    assert.equal(type === 'ag' ? monitor.checkAntigravityTranscript(t0+3000)?.state : monitor.checkCodex(t0+3000)?.state, type === 'ag' ? 'waiting' : 'success', 'small leading fragment: '+type);
+  }
+
   // 1. Accepted prompt outranks subsequent assistant commentary, reasoning, and tool outputs within 3s
   const { monitor, dir, sessions } = createMonitor('accepted');
   const file = path.join(sessions, 'rollout-question.jsonl');
@@ -86,9 +119,37 @@ try {
   assert.equal(expiry.monitor.checkCodex(t0)?.state, 'waiting');
   assert.equal(expiry.monitor.checkCodex(t0 + 299_000)?.state, 'waiting', '299s must still wait');
   assert.equal(expiry.monitor.codexAsyncCache.get(expiryFile)?.pending.size, 1, '299s pending record retained');
+  const expiryPending = expiry.monitor.codexAsyncCache.get(expiryFile).pending;
   assert.equal(expiry.monitor.checkCodex(t0 + 300_000), null, 'exact 300s boundary must expire waiting');
-  assert.equal(expiry.monitor.codexAsyncCache.get(expiryFile)?.pending.size, 0, 'expired pending record must be deleted from Map');
+  assert.equal(expiryPending.size, 0, 'expired pending record must be deleted from Map');
   assert.equal(expiry.monitor.checkCodex(t0 + 310_000), null, 'waiting uses the existing five-minute cap');
+
+  // After the normal wait horizon, cold handoff discovery must not re-read unchanged files.
+  const quiet = createMonitor('quiet-history');
+  const history = path.join(quiet.sessions,'rollout-history.jsonl');
+  add(history,{type:'event_msg',payload:{type:'task_started',turn_id:'quiet'}},t0);
+  const six = t0 + 360000;
+  assert.equal(quiet.monitor.checkCodex(six),null);
+  const read = fs.readSync;
+  let bytes = 0;
+  try {
+    fs.readSync = (...args) => { const n = read(...args); bytes += n; return n; };
+    for (let i=1;i<=12;i++) assert.equal(quiet.monitor.checkCodex(six+i*500),null);
+  } finally { fs.readSync = read; }
+  assert.equal(bytes,0,'unchanged 6-minute session must not re-read bytes including across rediscovery');
+  add(history,{type:'response_item',payload:{type:'function_call',name:'request_permissions',call_id:'new-approval'}},six+6100);
+  assert.equal(quiet.monitor.checkCodex(six+10000)?.state,'approval');
+  assert.equal(quiet.monitor.checkCodex(six+970000),null);
+  assert.equal(quiet.monitor.codexStateCache.has(history),false);
+  const phase = createMonitor('phase');
+  const phaseFile = path.join(phase.sessions,'rollout-phase.jsonl');
+  add(phaseFile,{type:'event_msg',payload:{type:'task_started',turn_id:'phase'}},t0);
+  add(phaseFile,{type:'event_msg',payload:{type:'item_completed',turn_id:'phase',item:{type:'agentMessage',phase:'final_answer',text:'x'.repeat(150000)}}},t0+100);
+  add(phaseFile,{type:'session_meta',payload:{}},t0+200);
+  assert.equal(phase.monitor.checkCodex(t0+500)?.openTurn,true);
+  add(phaseFile,{type:'session_meta',payload:{}},t0+20000);
+  assert.notEqual(phase.monitor.checkCodex(t0+20100)?.state,'success');
+
 
   // 3. AP02 cache transition: ordinary reasoning at 250s, no file change at 310s -> cache path recovers thinking
   const cachedFallback = createMonitor('cached-fallback');

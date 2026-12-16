@@ -1764,6 +1764,7 @@ try {
     $tickSb = [scriptblock]::Create($tickHook.Arguments[0].ScriptBlock.Extent.Text.Trim('{}'))
     function Invoke-ProdTimerTick {
         $script:monitorStartTime = [DateTime]::UtcNow
+    $script:MonitorProc = [pscustomobject]@{ Id = 900001; HasExited = $false }
         $script:lastStatusHeartbeatMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
         & $tickSb
         Pump-Wpf
@@ -2873,17 +2874,25 @@ try {
             $PetImage.RaiseEvent($syncLostArgs)
         }
     }
+    $prevL = $Window.Left; $prevT = $Window.Top
+    $previousHitTest = $PetImage.IsHitTestVisible
+    $previousTopmost = $Config.Topmost
     try {
-        $prevL = $Window.Left; $prevT = $Window.Top
-        [void]$PetImage.CaptureMouse()
+        $Config.Topmost = $false
+        Sync-AgentPetTopmost -Force
+        if ($Window.Topmost) { throw 'Case 28 inherited an always-on-top window' }
         Start-PetPressSquash
         for ($pf = 0; $pf -lt 15 -and (-not ($PetScale.ScaleY -lt 0.96 -and $PetScale.ScaleX -gt 1.04)); $pf++) { Pump-Wpf 15 }
+        # Capture before setting the drag target. Native mouse moves can occur during capture.
+        [void]$PetImage.CaptureMouse()
         $script:isDragging = $true
         $Window.Left = 220
         $Window.Top = 310
         $upArgs = [System.Windows.Input.MouseButtonEventArgs]::new($case28MouseDev, 0, [System.Windows.Input.MouseButton]::Left)
         $upArgs.RoutedEvent = [System.Windows.UIElement]::MouseLeftButtonUpEvent
         $PetImage.RaiseEvent($upArgs)
+        if ($PetImage.IsMouseCaptured) { throw 'Case 28: drag release retained mouse capture' }
+        $PetImage.IsHitTestVisible = $false
         Pump-Wpf
         $dragTestCheck.syncLostFired   = [bool]$script:case28SyncLost
         $dragTestCheck.dragBounceCount = $script:testBounceCalls
@@ -2899,16 +2908,19 @@ try {
         $script:isDragging = $true
         Start-PetPressSquash
         for ($pf = 0; $pf -lt 15 -and (-not ($PetScale.ScaleY -lt 0.96 -or $PetScale.ScaleX -gt 1.04)); $pf++) { Pump-Wpf 15 }
-        $lostArgs = [System.Windows.Input.MouseEventArgs]::new($case28MouseDev, 0)
-        $lostArgs.RoutedEvent = [System.Windows.UIElement]::LostMouseCaptureEvent
-        $PetImage.RaiseEvent($lostArgs)
+        # The test wrapper releases real capture first, synthesizing a loss only when none exists.
+        Release-PetMouseCapture
+        if ($script:isDragging -or $PetImage.IsMouseCaptured) { throw 'Case 28: capture loss did not immediately end drag' }
         Pump-Wpf
         $dragTestCheck.lostBounceCount = $script:testBounceCalls
         $dragTestCheck.lostIsDragging  = [bool]$script:isDragging
-
-        $Window.Left = $prevL; $Window.Top = $prevT
     } finally {
         $PetImage.Remove_LostMouseCapture($case28LostSpy)
+        & $origReleaseCaptureFn
+        $Window.Left = $prevL; $Window.Top = $prevT
+        $PetImage.IsHitTestVisible = $previousHitTest
+        $Config.Topmost = $previousTopmost
+        Sync-AgentPetTopmost -Force
         $RefreshFlagPath = $origRefreshQPath
         Set-Item -Path function:global:Save-Config -Value $origSaveCfgFn
         Set-Item -Path function:global:Trigger-PetBounce -Value $origBounceFn
@@ -3005,7 +3017,17 @@ try {
         dirtyBeforeExit = [bool]$script:sliderConfigDirty
         expected = $exitVolumeSlider.Value
     }
+    $exitFlags = @($RefreshFlagPath, $RefreshBalanceFlagPath, $RefreshClaudeQuotaFlagPath)
+    foreach ($flag in $exitFlags) { [IO.File]::WriteAllText($flag, 'pending') }
+    # A later monitor may have replaced our child's PID before the window closed.
+    $script:MonPidPath = Join-Path $BaseDir 'test-monitor.pid'
+    $script:MonitorProc = [pscustomobject]@{ Id = 900001; HasExited = $true }
+    [IO.File]::WriteAllText($script:MonPidPath, '{"pid":900002}')
     $Window.Close()
+    if (-not [IO.File]::Exists($script:MonPidPath)) { throw 'Closing window removed a different monitor PID' }
+    foreach ($flag in $exitFlags) {
+        if (Test-Path -LiteralPath $flag) { throw ('Pending refresh survived window close: ' + [IO.Path]::GetFileName($flag)) }
+    }
     $windowExitConfig = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
     $windowExitPersistence.actual = $windowExitConfig.SoundVolume
     $windowExitPersistence.dirtyAfterExit = [bool]$script:sliderConfigDirty

@@ -6,6 +6,7 @@ import path from 'node:path';
 
 // 1. 在导入 agent-monitor 前创建临时目录并指定独立日志路径
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agentpet-bal-'));
+process.env.AGENTPET_TEST_ROOT = tmp;
 const tmpLog = path.join(tmp, 'test.log');
 
 // 在首次模块求值前通过 argv 注入 --log-file 参数，实现自隔离，禁止污染生产日志
@@ -28,12 +29,25 @@ try {
   assert.equal(probe.readPetConfig().Character, 'dragon');
   fs.writeFileSync(cfg, JSON.stringify({ ...disabled, Character: 'claude' }));
   assert.equal(probe.readPetConfig().Character, 'claude');
-  for (const malformed of ['{', 'null', '[]', '{"ClaudeQuotaEnabled":"false"}']) {
+  for (const malformed of ['{', 'null', '[]']) {
     fs.writeFileSync(cfg, malformed);
     assert.equal(probe.readPetConfig().Character, 'claude');
     assert.equal(probe.readPetConfig().ClaudeQuotaEnabled, false);
   }
+  // A bad switch must not discard unrelated settings or revive an older enabled switch.
+  fs.writeFileSync(cfg + '.bak', JSON.stringify({ Character: 'zcode', ClaudeQuotaEnabled: true }));
+  const partial = { Character: 'gemini', CodexQuotaEnabled: 'false', ClaudeQuotaEnabled: false, DeepSeekBalanceEnabled: true };
+  fs.writeFileSync(cfg, JSON.stringify(partial));
+  const cold = new AgentMonitor({ isProbe: true });
+  cold.paths.appDir = tmp;
+  for (const reader of [probe, cold]) {
+    assert.deepEqual(reader.readPetConfig(), { ...partial, CodexQuotaEnabled: false });
+  }
+  fs.writeFileSync(cfg, '{"ClaudeQuotaEnabled":null,"DeepSeekBalanceEnabled":1}');
+  assert.deepEqual(probe.readPetConfig(), { ClaudeQuotaEnabled: false, DeepSeekBalanceEnabled: false });
   fs.writeFileSync(cfg, '{}');
+assert.equal(probe.readPetConfig().ClaudeQuotaEnabled, false, 'empty main must not re-enable disabled providers');
+fs.writeFileSync(cfg, JSON.stringify({CodexQuotaEnabled:true,ClaudeQuotaEnabled:true,DeepSeekBalanceEnabled:true}));
   const forced = [0, 0, 0];
   probe.pollQuota = force => { if (force) forced[0]++; };
   probe.pollBalance = force => { if (force) forced[1]++; };

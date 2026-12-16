@@ -132,7 +132,7 @@ function Stop-ProcessGracefullyThenForce([int]$targetPid, [bool]$isAppProcess = 
                 $sentClose = $true
             }
             if ($sentClose) {
-                for ($g = 0; $g -lt 6; $g++) {
+                for ($g = 0; $g -lt 20; $g++) {
                     Start-Sleep -Milliseconds 200
                     if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {
                         if (Test-Path $stopFlagPath) { Remove-Item $stopFlagPath -Force -ErrorAction SilentlyContinue }

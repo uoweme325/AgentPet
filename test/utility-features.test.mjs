@@ -48,7 +48,9 @@ const extracted = extractFunctions(psSource, [
   'Build-ClaudeQuotaFooterText',
   'Test-IsValidTaskCompletionCandidate',
   'Get-NextBubbleCycleMode',
+  'Read-SettingsObject',
   'Load-Config',
+  'Save-Config',
   'Test-BubbleModeEnabled',
   'Ensure-ValidDefaultBubbleMode',
   'Get-AutoStartCommand',
@@ -160,6 +162,12 @@ $results.targets = @{
 # 4. Window matching scores
 $results.scores = @{
     agExact    = Get-AgentWindowMatchScore 'antigravity' 'Antigravity' 'AgentPet - Antigravity' ''
+    agColon    = Get-AgentWindowMatchScore 'antigravity' 'pwsh' 'Antigravity: project' ''
+    codexColon = Get-AgentWindowMatchScore 'codex' 'WindowsTerminal' 'Codex: project' ''
+    claudeColon = Get-AgentWindowMatchScore 'claude' 'WindowsTerminal' 'Claude Code: project' ''
+    claudeWideColon = Get-AgentWindowMatchScore 'claude' 'WindowsTerminal' 'Claude Code：项目' ''
+    colonInEditor = Get-AgentWindowMatchScore 'codex' 'Code' 'Codex: project' ''
+    longerProduct = Get-AgentWindowMatchScore 'claude' 'pwsh' 'Claude Codebook: project' ''
     agSelfSkip = Get-AgentWindowMatchScore 'antigravity' 'powershell' 'AgentPet' ''
     codexApp   = Get-AgentWindowMatchScore 'codex' 'Codex' 'Codex' ''
     codexMsix  = Get-AgentWindowMatchScore 'codex' 'ChatGPT' 'ChatGPT' '' 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0\\app\\ChatGPT.exe'
@@ -228,8 +236,9 @@ $results.cycleQuoteOnly = @(
 # Legacy disabled default must be normalized when loaded and when changed while inspecting it
 & {
     $Config = @{}
-    $DefaultConfig = @{ CodexQuotaEnabled = $true; ClaudeQuotaEnabled = $true; DeepSeekBalanceEnabled = $true; BubbleMode = 'quota' }
-    $ConfigPath = [IO.Path]::GetTempFileName()
+    $DefaultConfig = @{ Character = 'claude'; CodexQuotaEnabled = $true; ClaudeQuotaEnabled = $true; DeepSeekBalanceEnabled = $true; BubbleMode = 'quota' }
+    $BaseDir = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N')))).FullName
+    $ConfigPath = Join-Path $BaseDir 'config.json'
     $ConfigBakPath = $ConfigPath + '.bak'
     try {
         @{ BubbleMode = 'deepseek'; DeepSeekBalanceEnabled = $false } | ConvertTo-Json | Set-Content -LiteralPath $ConfigPath -Encoding UTF8
@@ -238,7 +247,17 @@ $results.cycleQuoteOnly = @(
         function Write-PetLog($text) {}
         try {
             [IO.File]::Copy($ConfigPath, $ConfigBakPath)
-            [IO.File]::WriteAllText($ConfigPath, '{"DeepSeekBalanceEnabled":"false"}')
+            $partial = '{"Character":"dragon","BubbleMode":"quota","CodexQuotaEnabled":"false","ClaudeQuotaEnabled":false,"DeepSeekBalanceEnabled":true}'
+            [IO.File]::WriteAllText($ConfigPath, $partial)
+            Load-Config
+            if ($Config.Character -ne 'dragon' -or $Config.BubbleMode -ne 'deepseek' -or $Config.CodexQuotaEnabled -or $Config.ClaudeQuotaEnabled) {
+                throw 'Bad Codex switch replaced unrelated settings'
+            }
+            if ([IO.File]::ReadAllText($ConfigPath) -ne $partial) { throw 'Unexpected rewrite of readable settings' }
+            [IO.File]::WriteAllText($ConfigPath, '{"ClaudeQuotaEnabled":null,"DeepSeekBalanceEnabled":1}')
+            Load-Config
+            if (!$Config.CodexQuotaEnabled -or $Config.ClaudeQuotaEnabled -or $Config.DeepSeekBalanceEnabled) { throw 'Bad switch defaults' }
+            [IO.File]::WriteAllText($ConfigPath, '[]')
             Load-Config
             if ($Config.DeepSeekBalanceEnabled -or !$Config.ClaudeQuotaEnabled) { throw 'Invalid primary bypassed backup' }
         } finally { [IO.File]::Delete($ConfigBakPath) }
@@ -259,8 +278,21 @@ $results.cycleQuoteOnly = @(
         Ensure-ValidDefaultBubbleMode
         $results.disabledWhileBusy = $script:currentBubblePanel
         $results.disabledInspectionEnded = ($null -eq $script:userInspectPanel -and $script:userInspectUntil -eq [DateTime]::MinValue)
+
+        [IO.File]::WriteAllText($ConfigPath, 'null')
+        [IO.File]::WriteAllText($ConfigBakPath, '[]')
+        Load-Config
+        $saved = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($Config.BubbleMode -ne 'quote' -or $saved.BubbleMode -ne 'quote') {
+            throw "Recovery mode mismatch: memory=$($Config.BubbleMode), disk=$($saved.BubbleMode)"
+        }
+        foreach ($key in @('CodexQuotaEnabled','ClaudeQuotaEnabled','DeepSeekBalanceEnabled')) {
+            if ($saved.$key -ne $false) { throw "Corrupt configuration enabled $key" }
+        }
+        if (-not [IO.Directory]::GetFiles($BaseDir, 'config.json.corrupt.*').Length) { throw 'Lost corrupt configuration' }
     } finally {
-        Remove-Item -LiteralPath $ConfigPath -Force
+        foreach ($file in [IO.Directory]::GetFiles($BaseDir)) { [IO.File]::Delete($file) }
+        [IO.Directory]::Delete($BaseDir)
     }
 }
 
@@ -464,6 +496,12 @@ assert.equal(data.scores.chatgptOnly, 0, 'Standalone ChatGPT desktop app must no
 assert.equal(data.scores.codexOtherDir, 0, 'Unrelated exe under D:\\codex must not match codex');
 assert.equal(data.scores.codexTerm, 0, 'generic terminal does not identify Codex');
 assert.ok(data.scores.claudeNamed > 0);
+assert.equal(data.scores.agColon, 80);
+assert.equal(data.scores.codexColon, data.scores.codexNamed);
+assert.equal(data.scores.claudeColon, data.scores.claudeNamed);
+assert.equal(data.scores.claudeWideColon, data.scores.claudeNamed);
+assert.equal(data.scores.colonInEditor, 0);
+assert.equal(data.scores.longerProduct, 0);
 assert.equal(data.scores.desktopClaude, 0);
 assert.equal(data.scores.editorFile, 0);
 assert.equal(data.scores.docsPage, 0);

@@ -7,6 +7,7 @@ import { randomBytes } from 'node:crypto';
 
 // Import in probe mode so isolated replays never write to the running pet's log.
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agentpet-dsh-approval-'));
+process.env.AGENTPET_TEST_ROOT = base;
 const diagnosticLog = path.join(base, 'monitor.log');
 process.argv.push('--test-scan', '--log-file', diagnosticLog);
 const { AgentMonitor } = await import('../runtime/agent-monitor.mjs');
@@ -50,6 +51,9 @@ function replay(format) {
   append('turn/start', { turn: 4 });
   append('tool/call', { turn: 4, callId: 'call_a', name: 'shell' });
   expect('working', 'ordinary tool');
+  writeProjection(4, {call_a: start, call_b: {name:'search',at:now}});
+  assert.equal(expect('working','two calls').task, 'search');
+  writeProjection(4, {call_a:start});
   append('approval/asked', { id: 'a', callId: 'call_a', toolName: 'shell', reason: 'need permission to write' });
   assert.match(expect('approval', 'log-only approval').taskDetail, /need permission to write/);
   now += 310000;
@@ -219,9 +223,19 @@ function replay(format) {
   append('tool/result', { turn: 13, step: 1, message: { toolCallId: 'call_question' } });
   expect('thinking', 'answer clears waiting even while the old call remains in the projection');
   writeProjection(13, { call_question: now, call_next: now });
+  const staleProjection = JSON.parse(fs.readFileSync(projection,'utf8'));
+  staleProjection.record.rows.userQuestions.val.questions.active = [{id:'call_question', question:'Pick a shape'}];
+  fs.writeFileSync(projection, JSON.stringify(staleProjection));
+  fs.utimesSync(projection, now / 1000, now / 1000);
   append('step/end', { turn: 13, step: 1 });
   append('step/start', { turn: 13, step: 2 });
   expect('working', 'the next ordinary tool can work without reviving the old question');
+  append('tool/result', { turn: 13, step: 2, message: { toolCallId: 'call_next' } });
+  expect('thinking', 'completed calls in a stale projection cannot revive working or waiting');
+  staleProjection.record.rows.userQuestions.val.questions.active.push({ id:'new-question', question:'New choice?' });
+  fs.writeFileSync(projection, JSON.stringify(staleProjection));
+  fs.utimesSync(projection, now / 1000, now / 1000);
+  assert.match(expect('waiting', 'new projected question outruns its own journal').taskDetail, /New choice/);
   append('turn/end', { turn: 13, reason: { kind: 'aborted' } });
   assert.equal(expect('idle', 'an aborted turn without approval also ends').completion.outcome, 'aborted');
 

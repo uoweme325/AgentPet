@@ -1,7 +1,7 @@
 ﻿Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Drawing, System.Windows.Forms
 
 $ErrorActionPreference = 'Continue'
-$script:AppVersion = "2.0.2"
+$script:AppVersion = "2.1.0"
 $BaseDir = if ($PSScriptRoot) { $PSScriptRoot } elseif ($MyInvocation.MyCommand.Path) { Split-Path -Parent $MyInvocation.MyCommand.Path } else { (Get-Location).Path }
 
 # ============================================================================
@@ -11,8 +11,8 @@ $testProbe = Join-Path $BaseDir "__perm_probe_$PID.tmp"
 $hasWritePermission = $false
 try {
     [System.IO.File]::WriteAllText($testProbe, "probe", [System.Text.Encoding]::UTF8)
-    if (Test-Path $testProbe) {
-        Remove-Item $testProbe -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $testProbe) {
+        Remove-Item -LiteralPath $testProbe -Force -ErrorAction SilentlyContinue
         $hasWritePermission = $true
     }
 } catch {
@@ -29,15 +29,15 @@ $LogPath = Join-Path $BaseDir "runtime-error.log"
 
 function Rotate-PetLog {
     try {
-        if (-not (Test-Path $LogPath)) { return }
+        if (-not (Test-Path -LiteralPath $LogPath)) { return }
         $fi = Get-Item $LogPath -ErrorAction SilentlyContinue
         if ($fi -and $fi.Length -ge 2MB) {
             $log3 = Join-Path $BaseDir "runtime-error.3.log"
             $log2 = Join-Path $BaseDir "runtime-error.2.log"
             $log1 = Join-Path $BaseDir "runtime-error.1.log"
-            if (Test-Path $log3) { Remove-Item $log3 -Force -ErrorAction SilentlyContinue }
-            if (Test-Path $log2) { Rename-Item $log2 $log3 -Force -ErrorAction SilentlyContinue }
-            if (Test-Path $log1) { Rename-Item $log1 $log2 -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $log3) { Remove-Item $log3 -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $log2) { Rename-Item $log2 $log3 -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $log1) { Rename-Item $log1 $log2 -Force -ErrorAction SilentlyContinue }
             Rename-Item $LogPath $log1 -Force -ErrorAction SilentlyContinue
         }
     } catch {}
@@ -89,6 +89,7 @@ $script:MonPidPath = Join-Path (Join-Path $BaseDir "runtime") "monitor.pid"
 $script:InstanceMutexes = @()
 $mutexCreated = $false
 try {
+$script:wakeEvent = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::AutoReset, 'Local\AgentPet_SingleInstance_Mutex_Wake_v2')
     foreach ($name in @("Local\AgentPet_SingleInstance_Mutex", "Local\AgentPet_SingleInstance_Mutex_p")) {
         $mutexCreated = $false
         $handle = [System.Threading.Mutex]::new($false, $name, [ref]$mutexCreated)
@@ -104,9 +105,8 @@ try {
 
 if (-not $mutexCreated) {
     foreach ($handle in $script:InstanceMutexes) { $handle.Dispose() }
-    Write-PetLog "Another active instance is currently running. Signaling wake.flag..."
-    $wakeFlag = Join-Path $BaseDir "wake.flag"
-    try { [System.IO.File]::WriteAllText($wakeFlag, [DateTime]::UtcNow.Ticks.ToString()) } catch {}
+    [void]$script:wakeEvent.Set()
+    try { [IO.File]::WriteAllText((Join-Path $BaseDir 'wake.flag'), [DateTime]::UtcNow.Ticks.ToString()) } catch {}
     [System.Windows.Forms.MessageBox]::Show("AgentPet 已经在运行中啦！`n已为您唤醒置顶桌宠窗口。", "AgentPet 提示", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
     Write-PetLog "Exiting duplicate instance."
     exit 0
@@ -114,9 +114,10 @@ if (-not $mutexCreated) {
 
 # Record own PID metadata for safe process termination & path validation (P0-1)
 $script:AppStartTimeMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+$script:appUptime = [Diagnostics.Stopwatch]::StartNew()
 try {
     $staleStopFlag = Join-Path (Join-Path $BaseDir "runtime") "stop.flag"
-    if (Test-Path $staleStopFlag) { Remove-Item $staleStopFlag -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $staleStopFlag) { Remove-Item $staleStopFlag -Force -ErrorAction SilentlyContinue }
 } catch {}
 try {
     $appPidMeta = @{
@@ -562,9 +563,7 @@ public static class AgentPetNative {
         IntPtr curFg = GetForegroundWindow();
         if (curFg == IntPtr.Zero) return false;
         if (curFg == hwnd) return true;
-        uint curFgPid = 0;
-        GetWindowThreadProcessId(curFg, out curFgPid);
-        return targetPid != 0 && curFgPid == targetPid;
+        return false;
     }
 
     public static bool FocusWindow(IntPtr hwnd) {
@@ -665,6 +664,23 @@ $DefaultConfig = [ordered]@{
 $Config = [ordered]@{}
 foreach ($k in $DefaultConfig.Keys) { $Config[$k] = $DefaultConfig[$k] }
 
+function Read-SettingsObject([string]$json) {
+    if ($json.TrimStart() -notmatch '^\{') { throw 'Expected configuration object' }
+    $obj = $json | ConvertFrom-Json -ErrorAction Stop
+    if (-not @($obj.PSObject.Properties).Count) { throw 'Empty configuration' }
+    foreach ($key in @('Scale','BubbleScale','FontScale','SoundVolume','Left','Top')) {
+        if ($null -eq $obj.$key) { continue }
+        $v = [double]$obj.$key
+        if ([double]::IsNaN($v) -or [double]::IsInfinity($v)) { throw 'Invalid numeric setting' }
+        if ($key -like '*Scale' -and ($v -lt 0.1 -or $v -gt 4)) { throw 'Invalid scale' }
+        if ($key -eq 'SoundVolume' -and ($v -lt 0 -or $v -gt 1000)) { throw 'Invalid volume' }
+    }
+    foreach ($key in @('CodexQuotaEnabled','ClaudeQuotaEnabled','DeepSeekBalanceEnabled')) {
+        if ($obj.PSObject.Properties[$key] -and $obj.$key -isnot [bool]) { $obj.$key = $false }
+    }
+    return $obj
+}
+
 function Save-Config {
     $tmpPath = Join-Path $BaseDir ("config.json." + $PID + ".tmp")
     try {
@@ -672,19 +688,23 @@ function Save-Config {
         [System.IO.File]::WriteAllText($tmpPath, $json, [System.Text.Encoding]::UTF8)
 
         # Single backup file: retain last good config
-        if (Test-Path $ConfigPath) {
-            try { [System.IO.File]::Copy($ConfigPath, $ConfigBakPath, $true) } catch {
-                Write-PetLog "Warning: Failed to update config.json.bak: $($_.Exception.Message)"
-            }
-        }
-
-        # Atomic move / replace
-        Move-Item -Path $tmpPath -Destination $ConfigPath -Force
+        if ([IO.File]::Exists($ConfigPath)) {
+            $backup = $null
+            try {
+                $prior = Read-SettingsObject ([IO.File]::ReadAllText($ConfigPath))
+                if ($prior) { $backup = $ConfigBakPath }
+            } catch {}
+            if ($backup) { [IO.File]::Replace($tmpPath, $ConfigPath, $backup) }
+            else { Move-Item -LiteralPath $tmpPath -Destination $ConfigPath -Force -ErrorAction Stop }
+        } else { [IO.File]::Move($tmpPath, $ConfigPath) }
+        $script:configRetryAt = $null
         $script:sliderConfigDirty = $false
     } catch {
+        $script:sliderConfigDirty = $true
+        $script:configRetryAt = [DateTime]::UtcNow.AddSeconds(5)
         Write-PetLog "Error saving configuration: $($_.Exception.Message)"
-        if (Test-Path $tmpPath) {
-            Remove-Item -Path $tmpPath -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $tmpPath) {
+            Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
         }
     }
 }
@@ -709,17 +729,10 @@ function Get-ValidDefaultBubbleMode {
 
 function Load-Config {
     $loaded = $null
-    $hadConfig = (Test-Path $ConfigPath) -or (Test-Path $ConfigBakPath)
-    function Read-SettingsObject([string]$json) {
-        if ($json.TrimStart() -notmatch '^\{') { throw 'Expected configuration object' }
-        $obj = $json | ConvertFrom-Json -ErrorAction Stop
-        foreach ($key in @('CodexQuotaEnabled','ClaudeQuotaEnabled','DeepSeekBalanceEnabled')) {
-            if ($obj.PSObject.Properties[$key] -and $obj.$key -isnot [bool]) { throw "Invalid switch $key" }
-        }
-        return $obj
-    }
+    $hadConfig = (Test-Path -LiteralPath $ConfigPath) -or (Test-Path -LiteralPath $ConfigBakPath)
+
     # 1. Try reading primary config.json
-    if (Test-Path $ConfigPath) {
+    if (Test-Path -LiteralPath $ConfigPath) {
         try {
             $raw = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)
             if (-not [string]::IsNullOrWhiteSpace($raw)) {
@@ -727,12 +740,12 @@ function Load-Config {
                 if ($parsed) { $loaded = $parsed }
             }
         } catch {
-            Write-PetLog "Warning: Primary config.json corrupted or unreadable ($($_.Exception.Message)). Attempting recovery from backup..."
+            Write-PetLog "Warning: Primary config.json corrupted or unreadable ($($_.Exception.GetType().Name)). Attempting recovery from backup..."
         }
     }
 
     # 2. Try recovering from config.json.bak
-    if (-not $loaded -and (Test-Path $ConfigBakPath)) {
+    if (-not $loaded -and (Test-Path -LiteralPath $ConfigBakPath)) {
         try {
             $rawBak = [System.IO.File]::ReadAllText($ConfigBakPath, [System.Text.Encoding]::UTF8)
             if (-not [string]::IsNullOrWhiteSpace($rawBak)) {
@@ -744,33 +757,34 @@ function Load-Config {
                 }
             }
         } catch {
-            Write-PetLog "Warning: Backup config.json.bak also corrupted ($($_.Exception.Message))."
+            Write-PetLog "Warning: Backup config.json.bak also corrupted ($($_.Exception.GetType().Name))."
         }
     }
 
     # 3. If both failed, preserve corrupt file with timestamp and use defaults
-    if (-not $loaded -and (Test-Path $ConfigPath)) {
+    if (-not $loaded -and (Test-Path -LiteralPath $ConfigPath)) {
         $corruptArchive = Join-Path $BaseDir ("config.json.corrupt." + [DateTime]::UtcNow.ToString("yyyyMMddHHmmss"))
         Write-PetLog "Warning: Both primary and backup config corrupted. Preserving evidence to $corruptArchive and resetting to defaults."
-        try { Move-Item -Path $ConfigPath -Destination $corruptArchive -Force -ErrorAction SilentlyContinue } catch {}
+        try { Move-Item -LiteralPath $ConfigPath -Destination $corruptArchive -Force -ErrorAction SilentlyContinue } catch {}
     }
 
     foreach ($k in $DefaultConfig.Keys) { $Config[$k] = $DefaultConfig[$k] }
     if ($loaded) {
         foreach ($k in $DefaultConfig.Keys) {
-            if ($null -ne $loaded.$k) { $Config[$k] = $loaded.$k }
+            if ($null -eq $loaded.$k) { continue }
+            $value = $loaded.$k
+            if ($DefaultConfig[$k] -is [bool] -and $value -isnot [bool]) {
+                $parsedBool = $false
+                if (-not [bool]::TryParse([string]$value, [ref]$parsedBool)) { continue }
+                $value = $parsedBool
+            }
+            $Config[$k] = $value
         }
-    } else {
-        if ($hadConfig) {
-            $Config.CodexQuotaEnabled = $false
-            $Config.ClaudeQuotaEnabled = $false
-            $Config.DeepSeekBalanceEnabled = $false
-        }
-        Save-Config
+    } elseif ($hadConfig) {
+        $Config.CodexQuotaEnabled = $false
+        $Config.ClaudeQuotaEnabled = $false
+        $Config.DeepSeekBalanceEnabled = $false
     }
-    $Config.CodexQuotaEnabled = ($Config.CodexQuotaEnabled -ne $false)
-    $Config.ClaudeQuotaEnabled = ($Config.ClaudeQuotaEnabled -ne $false)
-    $Config.DeepSeekBalanceEnabled = ($Config.DeepSeekBalanceEnabled -ne $false)
     $Config.BubbleMode = Get-ValidDefaultBubbleMode
     $Config.HoverDetailsEnabled = [bool]$Config.HoverDetailsEnabled
     # Tray disable switch was removed from the UI, so ensure TrayEnabled always self-heals on load.
@@ -790,6 +804,7 @@ function Load-Config {
     }
     $bs = if ($Config.BubbleScale) { [double]$Config.BubbleScale } else { 1.0 }
     $Config.BubbleScale = [Math]::Max(0.8, [Math]::Min(1.3, $bs))
+    if (-not $loaded) { Save-Config }
 }
 
 Load-Config
@@ -893,7 +908,7 @@ $ZCodeQuotes = @(
 )
 
 $QuotesPath = Join-Path $AssetsDir "quotes.json"
-if (Test-Path $QuotesPath) {
+if (Test-Path -LiteralPath $QuotesPath) {
     try {
         $qJson = Get-Content $QuotesPath -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($qJson.quotes -and $qJson.quotes.Count -gt 0) {
@@ -1000,7 +1015,7 @@ function Get-CharacterWakeQuote([string]$charKey) {
 # 5. Load XAML & Bind UI Controls
 # ============================================================================
 $XamlPath = Join-Path $BaseDir "AgentPet.xaml"
-if (-not (Test-Path $XamlPath)) {
+if (-not (Test-Path -LiteralPath $XamlPath)) {
     Write-PetLog "FATAL: AgentPet.xaml not found in $BaseDir"
     [System.Windows.Forms.MessageBox]::Show("找不到 AgentPet.xaml 文件，请检查安装完整性！`n路径: $BaseDir", "AgentPet 启动失败", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
     exit 1
@@ -1008,6 +1023,7 @@ if (-not (Test-Path $XamlPath)) {
 try {
     $XamlContent = [System.IO.File]::ReadAllText($XamlPath, [System.Text.Encoding]::UTF8)
     $Window = [System.Windows.Markup.XamlReader]::Parse($XamlContent)
+    $Window.Title = "AgentPet v$($script:AppVersion) · 智能体桌宠"
 } catch {
     Write-PetLog "FATAL: Failed to parse XAML: $($_.Exception.ToString())"
     [System.Windows.Forms.MessageBox]::Show("XAML 界面文件解析失败：`n$($_.Exception.Message)", "AgentPet 启动失败", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
@@ -2936,6 +2952,7 @@ function Get-WorkBubbleDisplayTask($stObj) {
     if (-not $stObj) { return "正在执行步骤..." }
     $state = if ($stObj.state) { ([string]$stObj.state).ToLowerInvariant() } else { "working" }
     $taskText = if ($stObj.task -and (-not [string]::IsNullOrWhiteSpace([string]$stObj.task))) { ([string]$stObj.task).Trim() } else { "" }
+    $taskText = $taskText -replace '(?i)(?:bearer\s+|(?:password|token|api[_-]?key|secret)["'']?\s*[:=]\s*|--(?:token|password|api-key)\s+|sk-)(?:"[^"]*"|''[^'']*''|[^\s,;]+)', '[REDACTED]'
     $stateText = Resolve-CharacterWorkStateText $stObj
     $hoverOn = ($null -ne $Config -and [bool]$Config.HoverDetailsEnabled)
 
@@ -2952,7 +2969,9 @@ function Get-WorkBubbleDisplayTask($stObj) {
 function Get-WorkDetailDisplayBody($stObj) {
     if (-not $stObj) { return "正在执行步骤..." }
     $taskText = if ($stObj.task -and (-not [string]::IsNullOrWhiteSpace([string]$stObj.task))) { ([string]$stObj.task).Trim() } else { "" }
+    $taskText = $taskText -replace '(?i)(?:bearer\s+|(?:password|token|api[_-]?key|secret)["'']?\s*[:=]\s*|--(?:token|password|api-key)\s+|sk-)(?:"[^"]*"|''[^'']*''|[^\s,;]+)', '[REDACTED]'
     $detailText = if ($stObj.taskDetail -and (-not [string]::IsNullOrWhiteSpace([string]$stObj.taskDetail))) { ([string]$stObj.taskDetail).Trim() } else { "" }
+    $detailText = $detailText -replace '(?i)(?:bearer\s+|(?:password|token|api[_-]?key|secret)["'']?\s*[:=]\s*|--(?:token|password|api-key)\s+|sk-)(?:"[^"]*"|''[^'']*''|[^\s,;]+)', '[REDACTED]'
 
     if ($taskText -and $detailText) {
         if (($detailText -ceq $taskText) -or $detailText.StartsWith("当前任务：$taskText")) {
@@ -4793,8 +4812,8 @@ function Get-TrayTooltipText {
     }
     $summary = "AgentPet | $role"
     try {
-        if (Test-Path $RuntimeStatusPath) {
-            $st = Get-Content $RuntimeStatusPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if (Test-Path -LiteralPath $RuntimeStatusPath) {
+            $st = Get-Content -LiteralPath $RuntimeStatusPath -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($st -and $st.state) {
                 $src = if ($st.source) { [string]$st.source } else { "Agent" }
                 $task = if ($st.task) { [string]$st.task } else { [string]$st.state }
@@ -4829,7 +4848,7 @@ function Set-TrayIconForRole {
         default    { Join-Path $CharDir "claude-happy.png" }
     }
     try {
-        if (Test-Path $roleFile) {
+        if (Test-Path -LiteralPath $roleFile) {
             $source = New-Object System.Drawing.Bitmap($roleFile)
             $minX = $source.Width; $minY = $source.Height; $maxX = -1; $maxY = -1
             for ($y = 0; $y -lt $source.Height; $y++) {
@@ -4870,7 +4889,7 @@ function Set-TrayIconForRole {
     } catch { Log-Throttled "TrayIcon" "角色托盘图标加载失败：$($_.Exception.Message)" 60 }
     try {
         $fallback = Join-Path $AssetsDir "claude.ico"
-        if (Test-Path $fallback) { $script:NotifyIcon.Icon = New-Object System.Drawing.Icon($fallback) }
+        if (Test-Path -LiteralPath $fallback) { $script:NotifyIcon.Icon = New-Object System.Drawing.Icon($fallback) }
         else { $script:NotifyIcon.Icon = [System.Drawing.SystemIcons]::Application }
     } catch {}
 }
@@ -5254,20 +5273,20 @@ function Initialize-TrayIcon {
         [void]$menu.Items.Add($exit)
 
         $toggleVis.Add_Click({ Set-AgentPetWindowVisible ([bool]$script:trayWindowHidden) })
-        $work.Add_Click({ $script:manualBubbleHidden = $false; Set-AgentPetWindowVisible $true; Set-ActiveBubblePanel "work"; Show-Bubble 0 -Force })
+        $work.Add_Click({ $script:manualBubbleHidden = $false; Set-AgentPetWindowVisible $true; if ($script:agentBusy -and $script:lastWorkStatusObj -and $script:MonitorProc -and -not $script:MonitorProc.HasExited -and [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $script:lastStatusHeartbeatMs -lt 35000) { Set-ActiveBubblePanel "work"; Show-Bubble 0 -Force } else { Set-ActiveBubblePanel (Get-ValidDefaultBubbleMode); Show-Bubble 5.5 -Force } })
         $quota.Add_Click({ Set-AgentPetWindowVisible $true; Start-UserBubbleInspection "quota" })
         $claudeQuota.Add_Click({ Set-AgentPetWindowVisible $true; Start-UserBubbleInspection "claude" })
         $deepseek.Add_Click({ Set-AgentPetWindowVisible $true; Start-UserBubbleInspection "deepseek" })
         $quote.Add_Click({ Set-AgentPetWindowVisible $true; Show-TemporaryQuoteBubble $Config.Character 5.5 })
-        $defQuota.Add_Click({ $Config.BubbleMode = "quota"; Save-Config; if (-not $script:agentBusy) { if (-not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) { Set-ActiveBubblePanel "quota" } } })
-        $defClaude.Add_Click({ $Config.BubbleMode = "claude"; Save-Config; if (-not $script:agentBusy) { if (-not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) { Set-ActiveBubblePanel "claude"; Request-ClaudeQuotaRefresh } } })
-        $defDeepseek.Add_Click({ $Config.BubbleMode = "deepseek"; Save-Config; if (-not $script:agentBusy) { if (-not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) { Set-ActiveBubblePanel "deepseek"; Request-BalanceRefresh } } })
-        $defQuote.Add_Click({ $Config.BubbleMode = "quote"; Save-Config; if (-not $script:agentBusy) { if (-not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) { Set-ActiveBubblePanel "quote" } } })
+        $defQuota.Add_Click({ $Config.BubbleMode = "quota"; Save-Config; if (-not $script:agentBusy) { Set-ActiveBubblePanel "quota" } })
+        $defClaude.Add_Click({ $Config.BubbleMode = "claude"; Save-Config; if (-not $script:agentBusy) { Set-ActiveBubblePanel "claude"; Request-ClaudeQuotaRefresh } })
+        $defDeepseek.Add_Click({ $Config.BubbleMode = "deepseek"; Save-Config; if (-not $script:agentBusy) { Set-ActiveBubblePanel "deepseek"; Request-BalanceRefresh } })
+        $defQuote.Add_Click({ $Config.BubbleMode = "quote"; Save-Config; if (-not $script:agentBusy) { Set-ActiveBubblePanel "quote" } })
         $stampEmbossedItem.Add_Click({ param($sender, $e); Set-QuotaStampStyle ([string]$sender.Tag) -Preview })
         $stampLineartItem.Add_Click({ param($sender, $e); Set-QuotaStampStyle ([string]$sender.Tag) -Preview })
         $bubbleHide.Add_Click({ $script:manualBubbleHidden = $true; Hide-Bubble })
-        $pause10.Add_Click({ $Config.PauseMonitorUntil = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 600000; Reset-TaskCompletionTracker "Paused"; Save-Config; Update-TrayTooltip -Force })
-        $pause30.Add_Click({ $Config.PauseMonitorUntil = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 1800000; Reset-TaskCompletionTracker "Paused"; Save-Config; Update-TrayTooltip -Force })
+        $pause10.Add_Click({ $Config.PauseMonitorUntil = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 600000; Apply-AgentStatus @{ state = "idle" }; Save-Config; Update-TrayTooltip -Force })
+        $pause30.Add_Click({ $Config.PauseMonitorUntil = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 1800000; Apply-AgentStatus @{ state = "idle" }; Save-Config; Update-TrayTooltip -Force })
         $resume.Add_Click({ $Config.PauseMonitorUntil = 0; Save-Config; Update-TrayTooltip -Force })
         $trayTaskSoundItem.Add_Click({
             param($sender, $e)
@@ -5341,6 +5360,10 @@ function Initialize-TrayIcon {
         $trayCodexEnableItem.Add_Click({
             param($sender, $e)
             $Config.CodexQuotaEnabled = [bool]$sender.Checked
+            if (-not $Config.CodexQuotaEnabled) {
+                Apply-QuotaObject @{ok=$false}
+                $script:lastQuotaMtime = [IO.File]::GetLastWriteTimeUtc($RuntimeQuotaPath)
+            }
             Ensure-ValidDefaultBubbleMode
             Save-Config
             Sync-QuotaDisplayMenus
@@ -5357,10 +5380,16 @@ function Initialize-TrayIcon {
         $trayDshEnableItem.Add_Click({
             param($sender, $e)
             $Config.DeepSeekBalanceEnabled = [bool]$sender.Checked
+            if (-not $Config.DeepSeekBalanceEnabled) {
+                $script:lastBalanceObject = $null
+                $script:balanceRequestTimeout = $null
+                $script:balanceRequestStartedMs = 0
+                Read-InitialBalanceSnapshot
+            }
             Ensure-ValidDefaultBubbleMode
             Save-Config
             Sync-QuotaDisplayMenus
-            Request-BalanceRefresh
+            if ($Config.DeepSeekBalanceEnabled) { Request-BalanceRefresh }
         })
         $startHiddenItem.Add_Click({
             param($sender, $e)
@@ -5639,18 +5668,14 @@ function Apply-QuotaObject($qObj, [switch]$FromDisk) {
     if (-not $qObj) { return }
     $script:refreshingUntil = [DateTime]::MinValue
     Set-RefreshButtonBusy $RefreshQuotaBtn $false
-    if ($qObj.ok -eq $false) {
-        if ($script:showProResetRow) { $QuotaResetNotice.Text = "请求失败" } elseif ($ShortReset) { $ShortReset.Text = "请求失败" }
-        return
-    }
-    $invalidSnapshot = $false
+    $invalidSnapshot = $qObj.ok -eq $false
     if ($FromDisk -or $null -ne $qObj.observedAt) {
         try {
             $observed = if ([string]$qObj.observedAt -match '^\d+(\.\d+)?$') {
                 [DateTimeOffset]::FromUnixTimeMilliseconds([long][double]$qObj.observedAt)
             } else { [DateTimeOffset]::Parse([string]$qObj.observedAt) }
             $age = [DateTimeOffset]::UtcNow - $observed
-            $invalidSnapshot = $age.TotalDays -gt 7 -or $age.TotalSeconds -lt -2
+            $invalidSnapshot = $invalidSnapshot -or $age.TotalDays -gt 7 -or $age.TotalSeconds -lt -2
         } catch { $invalidSnapshot = $true }
     }
     if ($invalidSnapshot) {
@@ -5687,6 +5712,7 @@ function Apply-QuotaObject($qObj, [switch]$FromDisk) {
         }
 
         if ($qObj.source -eq "offline") { $QuotaResetNotice.Text = "离线快照" }
+
         # A successful snapshot replaces both windows, including one absent after an account switch.
         $script:lastShortRemaining = $null
         $script:lastWeekRemaining = $null
@@ -5706,7 +5732,8 @@ function Apply-QuotaObject($qObj, [switch]$FromDisk) {
                     $rem = $null
                     $resetText = "待刷新"
                 } else {
-                    $rem = if ($null -ne $w.remaining) { [int]$w.remaining } elseif ($null -ne $w.remainingPercent) { [int]$w.remainingPercent } else { [Math]::Max(0, [Math]::Min(100, [int][Math]::Round(100.0 - $used))) }
+                $remaining = if ($null -ne $w.remaining) { [double]$w.remaining } elseif ($null -ne $w.remainingPercent) { [double]$w.remainingPercent } else { 100.0 - $used }
+                $rem = if ($remaining -gt 0) { [Math]::Max(1,[Math]::Min(100,[int]$remaining)) } else { 0 }
                     $resetText = Format-ResetCountdown $resetsAt
                 }
 
@@ -5764,20 +5791,12 @@ function Apply-QuotaObject($qObj, [switch]$FromDisk) {
 }
 
 function Read-InitialQuotaSnapshot {
-    if (Test-Path $RuntimeQuotaPath) {
-        try {
-            $raw = Get-Content $RuntimeQuotaPath -Raw -Encoding UTF8 -ErrorAction Stop
-            $q = $raw | ConvertFrom-Json -ErrorAction Stop
-            if ($q -and $q.windows) {
-                Apply-QuotaObject $q -FromDisk
-            }
-        } catch {
-            Log-Throttled "ReadQuotaSnapshot" "读取初始额度快照失败：$($_.Exception.Message)" 30
-        }
-    }
+    # The new monitor supplies an account-checked result after startup.
+    $script:lastQuotaMtime = [IO.File]::GetLastWriteTimeUtc($RuntimeQuotaPath)
 }
 
 function Request-QuotaRefresh {
+    if ($Config.CodexQuotaEnabled -eq $false) { return }
     $now = [DateTime]::UtcNow
     if ($script:refreshingUntil -gt $now) { return }
     try {
@@ -5839,6 +5858,7 @@ function Set-RefreshButtonBusy($button, [bool]$busy) {
 }
 
 function Request-BalanceRefresh([switch]$Silent) {
+    if ($Config.DeepSeekBalanceEnabled -eq $false) { return }
     $now = [DateTime]::UtcNow
     if ($script:balanceRequestTimeout -and $now -le $script:balanceRequestTimeout) { return }
     $span = ($now - $script:lastBalanceRefreshRequestTime).TotalSeconds
@@ -5851,7 +5871,8 @@ function Request-BalanceRefresh([switch]$Silent) {
     }
 
     try {
-        [System.IO.File]::WriteAllText($RefreshBalanceFlagPath, [Guid]::NewGuid().ToString('N'), [System.Text.Encoding]::UTF8)
+        $script:balanceRequestId = [Guid]::NewGuid().ToString('N')
+        [System.IO.File]::WriteAllText($RefreshBalanceFlagPath, $script:balanceRequestId, [System.Text.Encoding]::UTF8)
         $script:lastBalanceRefreshRequestTime = $now
         if (-not $Silent) {
             $script:balanceRequestTimeout = $now.AddSeconds(15.0)
@@ -5881,6 +5902,7 @@ function Test-BalanceResultOwnedByRequest($balObj) {
     if (-not $balObj -or $script:balanceRequestStartedMs -le 0) { return $false }
     $st = [string]$balObj.status
     if ([string]::IsNullOrEmpty($st) -or $st -eq "loading") { return $false }
+    if ($script:balanceRequestId -and $balObj.PSObject.Properties['requestId']) { return $balObj.requestId -eq $script:balanceRequestId }
     if ($null -eq $balObj.lastAttemptAt) { return $false }
     $attemptMs = [double]0
     if (-not [double]::TryParse([string]$balObj.lastAttemptAt, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$attemptMs)) { return $false }
@@ -6362,6 +6384,7 @@ function Apply-BalanceObject($balObj, [switch]$IsInitialStartup) {
 }
 
 function Read-InitialBalanceSnapshot {
+    $script:lastBalanceMtime = [IO.File]::GetLastWriteTimeUtc($RuntimeBalancePath)
     if ($Config.DeepSeekBalanceEnabled -eq $false) {
         $script:balanceStartupPending  = $false
         $script:balanceStartupDeadline = $null
@@ -6378,9 +6401,7 @@ function Read-InitialBalanceSnapshot {
         return
     }
 
-    $script:lastBalanceMtime = if (Test-Path $RuntimeBalancePath) {
-        (Get-Item $RuntimeBalancePath -ErrorAction SilentlyContinue).LastWriteTimeUtc
-    } else { [DateTime]::MinValue }
+
     $script:balanceStartupPending  = $true
     $script:balanceStartupDeadline = [DateTime]::UtcNow.AddSeconds(15)
 
@@ -6395,7 +6416,7 @@ function Read-InitialBalanceSnapshot {
         errorCode = $null
         errorMessage = "启动同步中..."
     } -IsInitialStartup
-    Request-BalanceRefresh -Silent
+
 }
 
 # ============================================================================
@@ -6456,6 +6477,7 @@ function Format-ClaudeQuotaResetInfo($win, [string]$kind) {
     $dtLocal = [DateTimeOffset]::FromUnixTimeMilliseconds($ms).ToLocalTime()
     $nowLocal = [DateTimeOffset]::Now
     $diff = $dtLocal - $nowLocal
+    if ($diff.TotalSeconds -le 0) { return @{ Label = "待刷新"; Countdown = ""; Expired = $true } }
     if ($diff.TotalMinutes -le 1) {
         if ($kind -eq "5h") { return @{ Label = "即将重置"; Countdown = "即将重置" } }
         return @{ Label = "即将重置"; Countdown = "即将重置" }
@@ -6647,8 +6669,10 @@ function Apply-ClaudeQuotaObject($obj) {
     if ($script:claudeQuotaRequestTimeout -and $obj.errorCode -in @("HTTP_429", "HTTP_503")) {
         [void](Show-ClaudeQuotaRetryFeedback $obj ([DateTime]::UtcNow))
     }
+    if (-not $obj.refreshing -and $obj.status -ne "refreshing" -and $obj.errorCode -ne "CACHE_EXPIRED") {
     $script:claudeQuotaRequestTimeout = $null
     Set-RefreshButtonBusy $RefreshClaudeQuotaBtn $false
+    }
 
     $t = Get-CurrentTheme
     $charKey = if ($Themes.ContainsKey([string]$Config.Character)) { [string]$Config.Character } else { "claude" }
@@ -6751,12 +6775,14 @@ function Apply-ClaudeQuotaObject($obj) {
     }
     if ($ClaudeUpdatedText) { $ClaudeUpdatedText.Text = Format-ClaudeQuotaUpdatedLabel $obj }
 
-    $isLow = [bool]$obj.isLow
-    $is5hLow = [bool]$obj.isFiveHourLow
-    $is7dLow = [bool]$obj.isSevenDayLow
+    $r5 = Format-ClaudeQuotaResetInfo $obj.fiveHour "5h"
+    $r7 = Format-ClaudeQuotaResetInfo $obj.sevenDay "7d"
+    $is5hLow = $obj.isFiveHourLow -and -not $r5.Expired
+    $is7dLow = $obj.isSevenDayLow -and -not $r7.Expired
+    $isLow = $is5hLow -or $is7dLow
     if ($ClaudeQuotaRibbon) { $ClaudeQuotaRibbon.Background = if ($isLow) { $critBrush } else { $barBrush } }
     if ($ClaudeFooterText) {
-        $ClaudeFooterText.Text = Build-ClaudeQuotaFooterText $obj
+        $ClaudeFooterText.Text = if ($r5.Expired -or $r7.Expired) { "额度窗口已重置，待刷新" } else { Build-ClaudeQuotaFooterText $obj }
         $ClaudeFooterText.Foreground = if ($isLow) { $critBrush } else { $subBrush }
     }
 
@@ -6768,6 +6794,8 @@ function Apply-ClaudeQuotaObject($obj) {
 
         $p5 = [int]$obj.fiveHour.remainingPercent
         $p7 = [int]$obj.sevenDay.remainingPercent
+        if ($r5.Expired) { $p5 = 0 }
+        if ($r7.Expired) { $p7 = 0 }
         $c5Brush = if ($is5hLow) { $critBrush } else { $barBrush }
         $c7Brush = if ($is7dLow) { $critBrush } else { $bar2Brush }
         $c7TextBrush = if ($is7dLow) { $critBrush } else { $accentBrush }
@@ -6780,14 +6808,13 @@ function Apply-ClaudeQuotaObject($obj) {
             $ClaudeDualInnerArc.Stroke = $c5Brush
             $ClaudeDualInnerArc.Data = Build-ClaudeQuotaArcGeometry 34 34 19.5 $p5
         }
-        $r5 = Format-ClaudeQuotaResetInfo $obj.fiveHour "5h"
-        $r7 = Format-ClaudeQuotaResetInfo $obj.sevenDay "7d"
+
         if ($Claude5hDot)   { $Claude5hDot.Fill = $c5Brush }
         if ($Claude5hReset) { $Claude5hReset.Text = $r5.Label }
-        if ($Claude5hPct)   { $Claude5hPct.Text = "$p5%"; $Claude5hPct.Foreground = $c5Brush }
+        if ($Claude5hPct)   { $Claude5hPct.Text = if ($r5.Expired) { "—" } else { "$p5%" }; $Claude5hPct.Foreground = $c5Brush }
         if ($Claude7dDot)   { $Claude7dDot.Fill = $c7Brush }
         if ($Claude7dReset) { $Claude7dReset.Text = $r7.Label }
-        if ($Claude7dPct)   { $Claude7dPct.Text = "$p7%"; $Claude7dPct.Foreground = $c7TextBrush }
+        if ($Claude7dPct)   { $Claude7dPct.Text = if ($r7.Expired) { "—" } else { "$p7%" }; $Claude7dPct.Foreground = $c7TextBrush }
     } else {
         # Scheme B: Single thick outer ring + 30px role stamp + gradient mini progress bar & countdown (no extra badge)
         if ($ClaudeDualView)   { $ClaudeDualView.Visibility   = [System.Windows.Visibility]::Collapsed }
@@ -6796,7 +6823,8 @@ function Apply-ClaudeQuotaObject($obj) {
 
         $useFiveHour = ($layout -eq "five_hour_only" -and $obj.fiveHour -and (-not $obj.sevenDay))
         $win = if ($useFiveHour) { $obj.fiveHour } else { $obj.sevenDay }
-        $pct = if ($win) { [int]$win.remainingPercent } else { 0 }
+        $ri = if ($useFiveHour) { $r5 } else { $r7 }
+        $pct = if ($win -and -not $ri.Expired) { [int]$win.remainingPercent } else { 0 }
         $singleLow = if ($useFiveHour) { $is5hLow } else { $is7dLow }
         $ringBrush = if ($singleLow) { $critBrush } else { $barBrush }
         $pctBrush  = if ($singleLow) { $critBrush } else { $accentBrush }
@@ -6807,7 +6835,7 @@ function Apply-ClaudeQuotaObject($obj) {
             $ClaudeWeeklyArc.Data = Build-ClaudeQuotaArcGeometry 34 34 26.5 $pct
         }
         if ($ClaudeWeeklyPct) {
-            $ClaudeWeeklyPct.Text = "$pct%"
+            $ClaudeWeeklyPct.Text = if ($ri.Expired) { "—" } else { "$pct%" }
             $ClaudeWeeklyPct.Foreground = $pctBrush
         }
         if ($ClaudeWeeklyBarFillCol -and $ClaudeWeeklyBarRemCol) {
@@ -6824,9 +6852,9 @@ function Apply-ClaudeQuotaObject($obj) {
                 $ClaudeWeeklyBarStop1.Color = $ColorConv.ConvertFromString($t.BarBrush)
             }
         }
-        $ri = Format-ClaudeQuotaResetInfo $win ($(if ($useFiveHour) { "5h" } else { "7d" }))
-        if ($ClaudeWeeklyReset)     { $ClaudeWeeklyReset.Text = if ($useFiveHour) { $ri.Label } else { "$($ri.Label) 重置" } }
-        if ($ClaudeWeeklyCountdown) { $ClaudeWeeklyCountdown.Text = if ($useFiveHour) { "" } else { $ri.Countdown } }
+
+        if ($ClaudeWeeklyReset)     { $ClaudeWeeklyReset.Text = if ($useFiveHour -or -not $ri.Countdown -or $ri.Label -eq $ri.Countdown) { $ri.Label } else { "$($ri.Label) 重置" } }
+        if ($ClaudeWeeklyCountdown) { $ClaudeWeeklyCountdown.Text = if ($useFiveHour -or $ri.Label -eq $ri.Countdown) { "" } else { $ri.Countdown } }
     }
     Sync-ClaudeQuotaFontScale
 }
@@ -7433,7 +7461,7 @@ function Resolve-WaitingAgentTarget($statusObj) {
     return @{
         Key         = $key
         DisplayName = Get-AgentSourceDisplayName $key $source
-        Hint        = [string]$statusObj.task
+        Hint        = if ($statusObj.state -in @('waiting','approval') -and $statusObj.task -match '等待主人|请求批准|自动审查|需要主人|等待确认|等待回答|权限确认') { '' } else { [string]$statusObj.task }
     }
 }
 
@@ -7451,13 +7479,13 @@ function Get-AgentWindowMatchScore([string]$sourceKey, [string]$processName, [st
         "antigravity" {
             if ($p -eq "antigravity") { $score += 120 }
             elseif ($p -match '^antigravity[-_ ]') { $score += 95 }
-            if (($score -gt 0 -or $isTerminal) -and $t -match '^(?:.*\s[-—|]\s)?antigravity(?:$|\s+[-—|:])') { $score += 80 }
+            if (($score -gt 0 -or $isTerminal) -and $t -match '^(?:.*\s[-—|]\s)?antigravity(?:$|\s+[-—|]|\s*[:：])') { $score += 80 }
         }
         "codex" {
             if ($p -eq "codex") { $score += 120 }
             elseif ($p -match '^codex[-_ ]') { $score += 95 }
             elseif ($p -eq "chatgpt" -and ($exePath -match '(?:^|\\)openai\.codex(?:[_.\-\\]|$)|\\openai\\codex\\')) { $score += 120 }
-            if (($score -gt 0 -or $isTerminal) -and $t -match '^(?:.*\s[-—|]\s)?codex(?:$|\s+[-—|:])') { $score += 85 }
+            if (($score -gt 0 -or $isTerminal) -and $t -match '^(?:.*\s[-—|]\s)?codex(?:$|\s+[-—|]|\s*[:：])') { $score += 85 }
         }
         "dsh" {
             if ($p -in @("dsh", "deepseekhub", "deepseek-hub", "deepseek", "deepseek-harness", "deepseek harness")) { $score += 120 }
@@ -7469,15 +7497,16 @@ function Get-AgentWindowMatchScore([string]$sourceKey, [string]$processName, [st
         }
         "claude" {
             if ($p -match '^claude[-_ ]code$') { $score += 120 }
-            if (($p -eq 'claude' -or $isTerminal) -and $t -match '^(?:[✳✻✽✶·*]\s*|.*\s[-—|]\s)?claude code(?:$|\s+[-—|:])') { $score += 100 }
+            if (($p -eq 'claude' -or $isTerminal) -and $t -match '^(?:[✳✻✽✶·*]\s*|.*\s[-—|]\s)?claude code(?:$|\s+[-—|]|\s*[:：])') { $score += 100 }
         }
     }
 
     if ($score -gt 0 -and -not [string]::IsNullOrWhiteSpace($hintText)) {
         $hintTokens = ([string]$hintText -split '[\s/\\:：|·,，()（）\[\]]+') | Where-Object { $_.Length -ge 3 } | Select-Object -First 4
         foreach ($tok in $hintTokens) {
-            if ($t.Contains($tok.ToLowerInvariant())) {
-                $score += 10
+            if ($tok -notmatch '^(Codex|Claude|Code|DSH|DeepSeek|Harness|Antigravity|正在执行步骤|任务已完成|等待确认|等待回答|工作中|思考中|请求批准|完成|terminal|windows|powershell|command|running|working|completed|approval|report|project|workspace|desktop|users|default|shell|update|test|build|file|tool|open|read|write|task|agent|main|src)$' -and
+                ($t -split '\s+[-—|]\s+|[:：/\\]|\s+[·]\s+' | Where-Object { $_.Trim() -eq $tok })) {
+                $score = 300
                 break
             }
         }
@@ -7488,10 +7517,12 @@ function Get-AgentWindowMatchScore([string]$sourceKey, [string]$processName, [st
 function Find-WaitingAgentWindow($target, $windows, [int]$MinScore = 1) {
     $bestWin = $null
     $bestScore = 0
+    $matchCount = 0
     foreach ($w in $windows) {
         $wPath = if ($w -is [System.Collections.IDictionary]) { [string]$w['ProcessPath'] } elseif ($w.PSObject.Properties['ProcessPath']) { [string]$w.ProcessPath } else { '' }
         $score = Get-AgentWindowMatchScore $target.Key $w.ProcessName $w.Title $target.Hint $wPath
         if ($score -lt $MinScore) { continue }
+        $matchCount++
         if ($score -gt $bestScore) {
             $bestScore = $score
             $bestWin = $w
@@ -7500,6 +7531,7 @@ function Find-WaitingAgentWindow($target, $windows, [int]$MinScore = 1) {
             $bestWin = $null
         }
     }
+    if ($matchCount -gt 1 -and $bestScore -le 210) { $bestWin = $null }
     return @{ Window = $bestWin; Ambiguous = ($bestScore -gt 0 -and -not $bestWin) }
 }
 
@@ -7508,31 +7540,13 @@ function Invoke-FocusWaitingAgentWindow($statusObj) {
     if (-not $target) { return "未找到对应窗口" }
 
     $windows = [AgentPetNative]::EnumerateVisibleTopWindows($PID)
-    $choice = Find-WaitingAgentWindow $target $windows
-    $fromHidden = $false
-    if (-not $choice.Ambiguous -and -not $choice.Window) {
-        # Fallback: first check DWM-cloaked visible windows (e.g. Win+D Show Desktop / other virtual desktop,
-        # including Claude Code / Codex CLI terminals), then truly tray-hidden dedicated Agent desktop apps (SW_HIDE).
-        $hiddenWindows = [AgentPetNative]::EnumerateHiddenAppTopWindows($PID)
-        $cloakedVisible = @($hiddenWindows | Where-Object { $_.IsVisible })
-        if ($cloakedVisible.Count -gt 0) {
-            $cloakedChoice = Find-WaitingAgentWindow $target $cloakedVisible
-            if ($cloakedChoice.Ambiguous -or $cloakedChoice.Window) {
-                $choice = $cloakedChoice
-                $fromHidden = $true
-            }
-        }
-        if (-not $choice.Ambiguous -and -not $choice.Window) {
-            $trayHidden = @($hiddenWindows | Where-Object { -not $_.IsVisible })
-            if ($trayHidden.Count -gt 0) {
-                $hiddenChoice = Find-WaitingAgentWindow $target $trayHidden -MinScore 95
-                if ($hiddenChoice.Ambiguous -or $hiddenChoice.Window) {
-                    $choice = $hiddenChoice
-                    $fromHidden = $true
-                }
-            }
-        }
-    }
+    # Compare all eligible windows together so a generic visible title cannot hide a project match.
+    $hiddenWindows = [AgentPetNative]::EnumerateHiddenAppTopWindows($PID)
+    $eligible = @($hiddenWindows | Where-Object {
+        $_.IsVisible -or (Get-AgentWindowMatchScore $target.Key $_.ProcessName $_.Title '' $_.ProcessPath) -ge 95
+    })
+    $choice = Find-WaitingAgentWindow $target (@($windows) + $eligible)
+    $fromHidden = $choice.Window -and ($eligible.Hwnd -contains $choice.Window.Hwnd)
     if ($choice.Ambiguous) {
         Write-PetLog "Focus agent window ambiguous: [$($target.DisplayName)]"
         return "多个窗口，请手动切换"
@@ -7546,11 +7560,11 @@ function Invoke-FocusWaitingAgentWindow($statusObj) {
     }
 
     if (-not [AgentPetNative]::FocusWindow($bestWin.Hwnd)) {
-        Write-PetLog "Focus agent window failed foreground check: [$($target.DisplayName)] $($bestWin.ProcessName) - $($bestWin.Title)"
-        return "未能切到前台"
+        Write-PetLog "Focus agent window failed foreground check: [$($target.DisplayName)] $($bestWin.ProcessName)"
+        return "无法切到前台，请手动选择窗口"
     }
     $tag = if ($fromHidden) { "Focused tray-hidden agent window" } else { "Focused agent window" }
-    Write-PetLog "${tag}: [$($target.DisplayName)] $($bestWin.ProcessName) - $($bestWin.Title)"
+    Write-PetLog "${tag}: [$($target.DisplayName)] $($bestWin.ProcessName)"
     return ""
 }
 
@@ -7637,9 +7651,9 @@ $script:PressPlayer = New-Object System.Windows.Media.MediaPlayer
 $script:ReleasePlayer = New-Object System.Windows.Media.MediaPlayer
 $script:TaskCompletePlayer = New-Object System.Windows.Media.MediaPlayer
 try {
-    if (Test-Path $pressPath) { $script:PressPlayer.Open([System.Uri]$pressPath) }
-    if (Test-Path $releasePath) { $script:ReleasePlayer.Open([System.Uri]$releasePath) }
-    if (Test-Path $taskCompletePath) { $script:TaskCompletePlayer.Open([System.Uri]$taskCompletePath) }
+    if (Test-Path -LiteralPath $pressPath) { $script:PressPlayer.Open([System.Uri]$pressPath) }
+    if (Test-Path -LiteralPath $releasePath) { $script:ReleasePlayer.Open([System.Uri]$releasePath) }
+    if (Test-Path -LiteralPath $taskCompletePath) { $script:TaskCompletePlayer.Open([System.Uri]$taskCompletePath) }
 } catch {}
 
 function Play-PressSound {
@@ -7952,8 +7966,7 @@ function Set-QuotaStampStyle([string]$Style, [switch]$Preview) {
     Save-Config
     Update-Theme
     Sync-QuotaStampStyleMenuChecks
-    $busy = [bool]$script:agentBusy -or [bool](Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)
-    if ($Preview -and (-not $busy)) {
+    if ($Preview -and $Config.CodexQuotaEnabled -ne $false -and -not $script:agentBusy) {
         Set-AgentPetWindowVisible $true
         $script:manualBubbleHidden = $false
         Set-ActiveBubblePanel "quota"
@@ -8180,7 +8193,7 @@ function Build-ContextMenu {
             param($sender, $e)
             $Config.BubbleMode = [string]$sender.Tag
             Save-Config
-            if (-not $script:agentBusy -and -not (Get-Variable -Name agentBusy -ValueOnly -ErrorAction SilentlyContinue)) {
+            if (-not $script:agentBusy) {
                 Set-ActiveBubblePanel $Config.BubbleMode
                 if ($Config.BubbleMode -eq "quote") {
                     Set-QuoteDisplayText (Get-RandomCharacterQuote $Config.Character) -Animate
@@ -8585,10 +8598,10 @@ function Build-ContextMenu {
     $miBroadcast.Tag = "BroadcastMenu"
     Sync-WpfBroadcastMenu $miBroadcast
     $b10 = New-Object System.Windows.Controls.MenuItem; $b10.Header = "暂停播报 10 分钟"
-    $b10.Add_Click({ param($sender, $e) $Config.PauseMonitorUntil = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 600000; Reset-TaskCompletionTracker "Paused"; Save-Config; Sync-WpfBroadcastMenu $sender.Parent })
+    $b10.Add_Click({ param($sender, $e) $Config.PauseMonitorUntil = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 600000; Apply-AgentStatus @{ state = "idle" }; Save-Config; Sync-WpfBroadcastMenu $sender.Parent })
     [void]$miBroadcast.Items.Add($b10)
     $b30 = New-Object System.Windows.Controls.MenuItem; $b30.Header = "暂停播报 30 分钟"
-    $b30.Add_Click({ param($sender, $e) $Config.PauseMonitorUntil = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 1800000; Reset-TaskCompletionTracker "Paused"; Save-Config; Sync-WpfBroadcastMenu $sender.Parent })
+    $b30.Add_Click({ param($sender, $e) $Config.PauseMonitorUntil = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + 1800000; Apply-AgentStatus @{ state = "idle" }; Save-Config; Sync-WpfBroadcastMenu $sender.Parent })
     [void]$miBroadcast.Items.Add($b30)
     $bResume = New-Object System.Windows.Controls.MenuItem; $bResume.Header = "立即恢复播报"
     $bResume.Add_Click({ param($sender, $e) $Config.PauseMonitorUntil = 0; Save-Config; Sync-WpfBroadcastMenu $sender.Parent })
@@ -8751,6 +8764,7 @@ $PetImage.Add_MouseLeftButtonDown({
     $source = [System.Windows.PresentationSource]::FromVisual($Window)
     $script:dpiX = if ($source -and $source.CompositionTarget) { $source.CompositionTarget.TransformToDevice.M11 } else { 1.0 }
     $script:dpiY = if ($source -and $source.CompositionTarget) { $source.CompositionTarget.TransformToDevice.M22 } else { 1.0 }
+    $script:ignorePetUp = $false
     $script:mouseDownScreen = $PetImage.PointToScreen($e.GetPosition($PetImage))
     $script:winStartLeft = $Window.Left
     $script:winStartTop  = $Window.Top
@@ -8789,6 +8803,7 @@ function Release-PetMouseCapture {
 
 $PetImage.Add_MouseLeftButtonUp({
     param($s, $e)
+    if ($script:ignorePetUp) { $e.Handled = $true; return }
     $wasDragging = [bool]$script:isDragging
     $script:isDragging = $false
     $script:releasingPetMouseUp = $true
@@ -8851,8 +8866,17 @@ $PetImage.Add_MouseLeftButtonUp({
 })
 
 $PetImage.Add_LostMouseCapture({
-    $script:isDragging = $false
     if ($script:releasingPetMouseUp) { return }
+    $script:ignorePetUp = $true
+    if ($script:isDragging) {
+        Clamp-CharacterWindowPosition
+        $Config.Left = [Math]::Round($Window.Left)
+        $Config.Top = [Math]::Round($Window.Top)
+        Save-Config
+        Update-Facing
+    }
+    $script:isDragging = $false
+
     if ($PetScale -and ($PetScale.ScaleY -lt 0.96 -or $PetScale.ScaleX -gt 1.04)) {
         Trigger-PetBounce
     }
@@ -8969,8 +8993,16 @@ $script:MonitorProc = $null
 $script:CachedNodeExe = $null
 $script:LastNodeScanTime = [DateTime]::MinValue
 
+function Test-MonitorNode([string]$file) {
+    if (-not [IO.File]::Exists($file)) { return $false }
+    try {
+        $v = [Diagnostics.FileVersionInfo]::GetVersionInfo($file)
+        return ($v.FileMajorPart -ge 24 -or ($v.FileMajorPart -eq 22 -and $v.FileMinorPart -ge 15))
+    } catch { return $false }
+}
+
 function Find-NodeExe {
-    if ($script:CachedNodeExe -and (Test-Path $script:CachedNodeExe)) {
+    if ($script:CachedNodeExe -and (Test-Path -LiteralPath $script:CachedNodeExe)) {
         return $script:CachedNodeExe
     }
     $now = [DateTime]::UtcNow
@@ -8979,12 +9011,8 @@ function Find-NodeExe {
     }
     $script:LastNodeScanTime = $now
 
-    $cmd = Get-Command node -ErrorAction SilentlyContinue
-    if ($cmd) {
-        $script:CachedNodeExe = $cmd.Source
-        return $script:CachedNodeExe
-    }
-    $candidates = @(
+    $fromPath = @(Get-Command node.exe -CommandType Application -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source })
+    $candidates = $fromPath + @(
         "C:\Program Files\nodejs\node.exe",
         "C:\Program Files (x86)\nodejs\node.exe",
         (Join-Path $env:LOCALAPPDATA "Programs\node\node.exe"),
@@ -8994,25 +9022,25 @@ function Find-NodeExe {
         (Join-Path $BaseDir "node\node.exe")
     )
     foreach ($c in $candidates) {
-        if ($c -and (Test-Path $c)) {
+        if (Test-MonitorNode $c) {
             $script:CachedNodeExe = $c
             return $c
         }
     }
 
     $codexAppDir = Join-Path $env:LOCALAPPDATA "OpenAI\Codex\runtimes"
-    if (Test-Path $codexAppDir) {
+    if (Test-Path -LiteralPath $codexAppDir) {
         try {
             $subdirs = [System.IO.Directory]::GetDirectories($codexAppDir)
             foreach ($sd in $subdirs) {
                 $cand = Join-Path $sd "bin\node.exe"
-                if ([System.IO.File]::Exists($cand)) {
+                if (Test-MonitorNode $cand) {
                     $script:CachedNodeExe = $cand
                     return $cand
                 }
                 foreach ($ssd in [System.IO.Directory]::GetDirectories($sd)) {
                     $cand2 = Join-Path $ssd "bin\node.exe"
-                    if ([System.IO.File]::Exists($cand2)) {
+                    if (Test-MonitorNode $cand2) {
                         $script:CachedNodeExe = $cand2
                         return $cand2
                     }
@@ -9023,17 +9051,17 @@ function Find-NodeExe {
 
     # P2-PERF-1: Fast, non-recursive sibling runtime directory check (prevents UI thread lock)
     $cacheDir = Join-Path $env:USERPROFILE ".cache\codex-runtimes"
-    if (Test-Path $cacheDir) {
+    if (Test-Path -LiteralPath $cacheDir) {
         try {
             $subdirs = [System.IO.Directory]::GetDirectories($cacheDir)
             foreach ($sd in $subdirs) {
                 $cand = Join-Path $sd "dependencies\node\bin\node.exe"
-                if ([System.IO.File]::Exists($cand)) {
+                if (Test-MonitorNode $cand) {
                     $script:CachedNodeExe = $cand
                     return $cand
                 }
                 $cand2 = Join-Path $sd "bin\node.exe"
-                if ([System.IO.File]::Exists($cand2)) {
+                if (Test-MonitorNode $cand2) {
                     $script:CachedNodeExe = $cand2
                     return $cand2
                 }
@@ -9048,34 +9076,27 @@ function Find-NodeExe {
 
 function Start-AgentMonitor {
     if ($script:MonitorProc -and -not $script:MonitorProc.HasExited) { return }
+    $elapsed = $script:appUptime.ElapsedMilliseconds
+    if ($elapsed -lt $script:nextMonitorMs) { return }
+    $script:nextMonitorMs = $elapsed + [Math]::Min(30000.0,1000.0 * [Math]::Pow(2,[Math]::Min(5,[int]$script:monitorFailures)))
+    $script:monitorFailures = [int]$script:monitorFailures + 1
     $nodeExe = Find-NodeExe
-    if (-not $nodeExe -or -not (Test-Path $MonitorScript)) { return }
+    if (-not $nodeExe -or -not (Test-Path -LiteralPath $MonitorScript)) { return }
     try {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $nodeExe
         $stallSec = if ($null -ne $Config.StallDetectSeconds) { [int]$Config.StallDetectSeconds } else { 45 }
         if ($stallSec -lt 0) { $stallSec = 45 }
-        $psi.Arguments = "`"$MonitorScript`" --parent-pid $PID --stall-seconds $stallSec"
+        $script:monitorGeneration = [Guid]::NewGuid().ToString('N')
+        $script:statusSequence = 0
+        $psi.Arguments = "`"$MonitorScript`" --generation $script:monitorGeneration --parent-pid $PID --stall-seconds $stallSec"
         $psi.WorkingDirectory = $BaseDir
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
         $psi.RedirectStandardOutput = $false
         $psi.RedirectStandardError = $false
         $script:MonitorProc = [System.Diagnostics.Process]::Start($psi)
-        if ($script:MonitorProc -and $script:MonitorProc.Id) {
-            try {
-                $monPidMeta = @{
-                    pid = $script:MonitorProc.Id
-                    parentPid = $PID
-                    path = $MonitorScript
-                    startTime = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-                    baseDir = $BaseDir
-                }
-                [System.IO.File]::WriteAllText($script:MonPidPath, ($monPidMeta | ConvertTo-Json -Compress), [System.Text.Encoding]::UTF8)
-            } catch {}
-        }
-        # Issue ②: Fresh grace period on monitor launch so watchdog doesn't flash the bubble
-        $script:lastStatusHeartbeatMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        $script:monitorStartedMs = $elapsed
         $script:monitorStartTime = [DateTime]::UtcNow
     } catch {
         Log-Throttled "MonitorStart" "Failed to start agent-monitor daemon: $($_.Exception.Message)" 30
@@ -9219,7 +9240,7 @@ function Test-IsStaleOrMismatchedTurnCandidate($oldEntry, [string]$compTurnId, [
     if ($refTurnStart -gt 0 -and $effCompAt -gt 0 -and $effCompAt -lt $refTurnStart) {
         return $true
     }
-    if ($refActiveAt -gt 0 -and $effCompAt -gt 0 -and $effCompAt -lt $refActiveAt) {
+    if (-not ($compTurnId -and $compTurnId -eq $oldEntry.ActiveTurnId -and $refTurnStart -gt 0) -and $refActiveAt -gt 0 -and $effCompAt -gt 0 -and $effCompAt -lt $refActiveAt) {
         return $true
     }
 
@@ -9389,6 +9410,7 @@ function Update-TaskCompletionTracker($stObj, [long]$nowMs, [DateTime]$utcNow) {
         }
 
         if (Test-IsValidTaskCompletionCandidate $comp) {
+            if (-not $comp.eventAt -or $compEventAt -le 0 -or $compEventAt -gt $nowMs + 2000 -or $compTurnStart -gt $nowMs + 2000) { continue }
             $wasKnown = $script:activeWorkCohort.ContainsKey($key)
             $oldEntry = if ($wasKnown) { $script:activeWorkCohort[$key] } else { $null }
             $wasObservedActive = $wasKnown -and ([bool]$oldEntry.SeenActive)
@@ -9525,6 +9547,7 @@ function Update-TaskCompletionTracker($stObj, [long]$nowMs, [DateTime]$utcNow) {
         if ($ids.Count -gt 0 -and ($script:pendingCohortBatchKey -ne $batchKey -or $null -eq $script:pendingTaskCompleteDueUtc)) {
             $delaySec = Get-CompletionSettleDelaySeconds $completedEntries
             $script:pendingTaskCompleteDueUtc = $utcNow.AddSeconds($delaySec)
+        if ($script:appUptime) { $script:settleAtMs = $script:appUptime.ElapsedMilliseconds + 1000 * $delaySec }
             $script:pendingCompletionEventIds = $ids
             $script:pendingCohortBatchKey = $batchKey
         }
@@ -9543,7 +9566,9 @@ function Update-TaskCompletionTracker($stObj, [long]$nowMs, [DateTime]$utcNow) {
 
 function Try-SettleTaskCompleteSound([DateTime]$utcNow, [datetime]$localNow) {
     if ($null -eq $script:pendingTaskCompleteDueUtc) { return $false }
-    if ($utcNow -lt $script:pendingTaskCompleteDueUtc) { return $false }
+    if ($script:appUptime -and $null -ne $script:settleAtMs) {
+        if ($script:appUptime.ElapsedMilliseconds -lt $script:settleAtMs) { return $false }
+    } elseif ($utcNow -lt $script:pendingTaskCompleteDueUtc) { return $false }
 
     $nowMs = ([DateTimeOffset]$utcNow).ToUnixTimeMilliseconds()
     $pauseUntil = if ($null -ne $Config.PauseMonitorUntil) { [long]$Config.PauseMonitorUntil } else { 0 }
@@ -9586,7 +9611,7 @@ function Invoke-AgentMonitorTickTail([DateTime]$utcNow, [datetime]$localNow) {
     $nowMs = ([DateTimeOffset]$utcNow).ToUnixTimeMilliseconds()
     $stAgeSec = ($nowMs - $script:lastStatusHeartbeatMs) / 1000.0
     $monitorDead = (-not $script:MonitorProc -or $script:MonitorProc.HasExited)
-    $monitorJustStarted = ($script:monitorStartTime -and (($utcNow - $script:monitorStartTime).TotalSeconds -lt 15.0))
+    $monitorJustStarted = (-not $script:agentBusy -and $script:monitorStartTime -and (($utcNow - $script:monitorStartTime).TotalSeconds -lt 15.0))
     $isWaiting = ($script:lastAgentState -eq "waiting" -or $script:lastAgentState -eq "approval")
     $timeoutLimit = if ($isWaiting) { 60.0 } else { 35.0 }
 
@@ -9708,7 +9733,7 @@ function Apply-AgentStatus($stObj, [DateTime]$UtcNow = [DateTime]::UtcNow) {
     $atMs = if ($stObj.at) { [double]$stObj.at } else { $nowMs }
     $ageSec = ($nowMs - $atMs) / 1000.0
     $maxAgeSec = if ($state -in @("waiting", "approval", "stalled")) { 300.0 } else { 35.0 }
-    if ($ageSec -gt $maxAgeSec) {
+    if ($ageSec -lt -2 -or $ageSec -gt $maxAgeSec) {
         Reset-TaskCompletionTracker "StaleStatus"
         Set-WaitingWindowAttention $false
         $script:lastWorkStatusObj = $null
@@ -9849,27 +9874,30 @@ function Apply-AgentStatus($stObj, [DateTime]$UtcNow = [DateTime]::UtcNow) {
     # WO-06 + AG-03: waiting or approval alert (immediate on new state OR new question prompt; dedupe heartbeats; 60s reminder)
     if ($isWaiting) {
         $waitingAlertKey = if ($stObj.questionId) {
-            "$($stObj.source)|$state|$($stObj.questionId)"
+            $sessionKey = if ($stObj.source -eq 'Antigravity') { $stObj.rawId -replace '\.db$', '' } else { $stObj.rawId }
+            "$($stObj.source)|$state|$sessionKey|$($stObj.questionId)"
         } else {
             $waitRawId  = if ($stObj.rawId) { [string]$stObj.rawId } elseif ($stObj.sessionId) { [string]$stObj.sessionId } else { "" }
             $waitStep   = if ($null -ne $stObj.stepIdx) { [string]$stObj.stepIdx } else { "" }
             $waitPrompt = if ($stObj.taskDetail) { [string]$stObj.taskDetail } elseif ($stObj.task) { [string]$stObj.task } else { "" }
             "$($stObj.source)|$state|$waitRawId|$waitStep|$waitPrompt"
         }
+        $alertMs = if ($script:appUptime) { $script:appUptime.ElapsedMilliseconds } else { $nowMs }
+        if (-not $script:waitAlerts) { $script:waitAlerts = [Collections.Hashtable]::new([StringComparer]::Ordinal) }
+        foreach ($k in @($script:waitAlerts.Keys)) {
+            if ($alertMs - $script:waitAlerts[$k] -ge 60000) { $script:waitAlerts.Remove($k) }
+        }
         $isNewWaitPrompt = ($prevState -ne $state) -or ($script:lastWaitingAlertKey -cne $waitingAlertKey)
-        if ($isNewWaitPrompt) {
+        if ($isNewWaitPrompt) { $script:lastWaitingAlertKey = $waitingAlertKey }
+        if (-not $script:waitAlerts.ContainsKey($waitingAlertKey)) {
+            $script:waitAlerts[$waitingAlertKey] = $alertMs
             $script:lastWaitingAlertKey = $waitingAlertKey
             $script:waitingLastAlert = $UtcNow
             Set-ActiveBubblePanel "work"
             Show-Bubble 0 -Force
             Trigger-PetBounce
             Play-ApproveSound
-        } elseif (-not $script:waitingLastAlert -or ($UtcNow - $script:waitingLastAlert).TotalSeconds -ge 60) {
-            $script:waitingLastAlert = $UtcNow
-            Set-ActiveBubblePanel "work"
-            Show-Bubble 0 -Force
-            Trigger-PetBounce
-            Play-ApproveSound
+
         }
     } else {
         $script:waitingLastAlert = $null
@@ -9912,43 +9940,44 @@ function Poll-AgentMonitor {
     $hadMonitorProc = ($null -ne $script:MonitorProc)
     if (-not $script:MonitorProc -or $script:MonitorProc.HasExited) {
         if ($hadMonitorProc -and $script:MonitorProc.HasExited) {
+            $script:MonitorProc = $null
             Reset-TaskCompletionTracker "MonitorExited"
-            $script:startupCutoffMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+            if ($script:agentBusy -or $script:soloCompletionUntil) { $script:soloCompletionUntil = $null; Apply-AgentStatus @{state="idle"} }; $script:startupCutoffMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
         }
         Start-AgentMonitor
     }
 
     # 1. Watch runtime-quota.json file modification (atomic parse before updating mtime, Issue 11)
-    if (Test-Path $RuntimeQuotaPath) {
+    if ($Config.CodexQuotaEnabled -ne $false -and [IO.File]::Exists($RuntimeQuotaPath)) {
         try {
-            $item = Get-Item $RuntimeQuotaPath -ErrorAction SilentlyContinue
+            $item = Get-Item -LiteralPath $RuntimeQuotaPath -ErrorAction SilentlyContinue
             if ($item -and $item.LastWriteTimeUtc -ne $script:lastQuotaMtime) {
-                $raw = Get-Content $RuntimeQuotaPath -Raw -Encoding UTF8 -ErrorAction Stop
+                $raw = Get-Content -LiteralPath $RuntimeQuotaPath -Raw -Encoding UTF8 -ErrorAction Stop
                 $q = $raw | ConvertFrom-Json -ErrorAction Stop
-                if ($q) {
+                if ($q -and $q.generation -eq $script:monitorGeneration) {
                     $script:lastQuotaMtime = $item.LastWriteTimeUtc
                     Apply-QuotaObject $q -FromDisk
                 }
             }
         } catch {
-            Log-Throttled "QuotaRead" "Failed to parse runtime-quota.json: $($_.Exception.Message)"
+            Log-Throttled "QuotaRead" "Failed to parse runtime-quota.json: $($_.Exception.GetType().Name)"
         }
     }
 
     # 1.5 Watch runtime-claude-quota.json file modification
-    if ($RuntimeClaudeQuotaPath -and (Test-Path $RuntimeClaudeQuotaPath)) {
+    if ($Config.ClaudeQuotaEnabled -ne $false -and $RuntimeClaudeQuotaPath -and (Test-Path -LiteralPath $RuntimeClaudeQuotaPath)) {
         try {
-            $item = Get-Item $RuntimeClaudeQuotaPath -ErrorAction SilentlyContinue
+            $item = Get-Item -LiteralPath $RuntimeClaudeQuotaPath -ErrorAction SilentlyContinue
             if ($item -and $item.LastWriteTimeUtc -ne $script:lastClaudeQuotaMtime) {
-                $raw = Get-Content $RuntimeClaudeQuotaPath -Raw -Encoding UTF8 -ErrorAction Stop
+                $raw = Get-Content -LiteralPath $RuntimeClaudeQuotaPath -Raw -Encoding UTF8 -ErrorAction Stop
                 $cq = $raw | ConvertFrom-Json -ErrorAction Stop
-                if ($cq) {
+                if ($cq -and $cq.generation -eq $script:monitorGeneration) {
                     $script:lastClaudeQuotaMtime = $item.LastWriteTimeUtc
                     Apply-ClaudeQuotaObject $cq
                 }
             }
         } catch {
-            Log-Throttled "ClaudeQuotaRead" "Failed to parse runtime-claude-quota.json: $($_.Exception.Message)"
+            Log-Throttled "ClaudeQuotaRead" "Failed to parse runtime-claude-quota.json: $($_.Exception.GetType().Name)"
         }
     }
     if ($script:currentBubblePanel -eq "claude" -and $script:isBubbleOpen -and
@@ -9965,19 +9994,19 @@ function Poll-AgentMonitor {
     }
 
     # 3. Watch runtime-balance.json file modification (WO-35 baseline & 15s startup deadline)
-    if (Test-Path $RuntimeBalancePath) {
+    if ($Config.DeepSeekBalanceEnabled -ne $false -and [IO.File]::Exists($RuntimeBalancePath)) {
         try {
-            $item = Get-Item $RuntimeBalancePath -ErrorAction SilentlyContinue
+            $item = Get-Item -LiteralPath $RuntimeBalancePath -ErrorAction SilentlyContinue
             if ($item -and $item.LastWriteTimeUtc -ne $script:lastBalanceMtime) {
-                $raw = Get-Content $RuntimeBalancePath -Raw -Encoding UTF8 -ErrorAction Stop
+                $raw = Get-Content -LiteralPath $RuntimeBalancePath -Raw -Encoding UTF8 -ErrorAction Stop
                 $b = $raw | ConvertFrom-Json -ErrorAction Stop
-                if ($b) {
+                if ($b -and $b.generation -eq $script:monitorGeneration) {
                     $script:lastBalanceMtime = $item.LastWriteTimeUtc
                     Receive-BalanceSnapshot $b
                 }
             }
         } catch {
-            Log-Throttled "BalanceRead" "Failed to parse runtime-balance.json: $($_.Exception.Message)"
+            Log-Throttled "BalanceRead" "Failed to parse runtime-balance.json: $($_.Exception.GetType().Name)"
         }
     }
     if ($script:balanceStartupPending -and $script:balanceStartupDeadline -and ([DateTime]::UtcNow -ge $script:balanceStartupDeadline)) {
@@ -9996,19 +10025,21 @@ function Poll-AgentMonitor {
     }
 
     # 2. Watch runtime-status.json file modification (atomic parse before updating mtime, Issue 11)
-    if (Test-Path $RuntimeStatusPath) {
+    if (Test-Path -LiteralPath $RuntimeStatusPath) {
         try {
-            $item = Get-Item $RuntimeStatusPath -ErrorAction SilentlyContinue
-            if ($item -and $item.LastWriteTimeUtc -ne $script:lastStatusMtime) {
-                $raw = Get-Content $RuntimeStatusPath -Raw -Encoding UTF8 -ErrorAction Stop
+            $item = Get-Item -LiteralPath $RuntimeStatusPath -ErrorAction SilentlyContinue
+            if ($item -and $script:monitorGeneration -and ($item.LastWriteTimeUtc -ne $script:lastStatusMtime -or $script:tickCounter % 4 -eq 0 -or -not $script:statusSequence)) {
+                $raw = Get-Content -LiteralPath $RuntimeStatusPath -Raw -Encoding UTF8 -ErrorAction Stop
                 $st = $raw | ConvertFrom-Json -ErrorAction Stop
-                if ($st) {
+                if (($script:MonitorProc -and -not $script:MonitorProc.HasExited) -and $st -and $st.generation -eq $script:monitorGeneration -and $st.seq -gt $script:statusSequence) {
+                    $script:statusSequence = $st.seq
+                    if ($script:appUptime.ElapsedMilliseconds - $script:monitorStartedMs -gt 30000) { $script:monitorFailures = 0; $script:nextMonitorMs = 0 }
                     $script:lastStatusMtime = $item.LastWriteTimeUtc
                     Apply-AgentStatus $st
                 }
             }
         } catch {
-            Log-Throttled "StatusRead" "Failed to parse runtime-status.json: $($_.Exception.Message)"
+            Log-Throttled "StatusRead" "Failed to parse runtime-status.json: $($_.Exception.GetType().Name)"
         }
     }
 }
@@ -10086,8 +10117,8 @@ $Window.Add_SourceInitialized({
                 if ($msg -eq [AgentPetNative]::WM_NCHITTEST) {
                     try {
                         $lp = $lParam.ToInt64()
-                        $x = [int][int16]($lp -band 0xFFFF)
-                        $y = [int][int16](($lp -shr 16) -band 0xFFFF)
+            $x = (($lp -band 65535) -bxor 32768) - 32768
+            $y = ((($lp -shr 16) -band 65535) -bxor 32768) - 32768
                         $screenPt = New-Object System.Windows.Point($x, $y)
 
                         $handled.Value = $true
@@ -10112,6 +10143,9 @@ $Timer.Add_Tick({
     if ($script:previousUiTick -and $now -lt $script:previousUiTick) {
         # Keep relative timeouts intact when the wall clock moves backwards.
         $shift = $now - $script:previousUiTick
+        if ([long]$Config.PauseMonitorUntil -gt 0) {
+            $Config.PauseMonitorUntil = [Math]::Max(0L, [long]$Config.PauseMonitorUntil + [long]$shift.TotalMilliseconds)
+        }
         foreach ($key in @('refreshingUntil','balanceRequestTimeout','claudeQuotaRequestTimeout',
             'lastBalanceRefreshRequestTime','lastClaudeQuotaRefreshAt','claudeRetryFeedbackUntil',
             'userInspectUntil','lastInteractTime','bubbleCloseTime')) {
@@ -10122,40 +10156,45 @@ $Timer.Add_Tick({
         }
         if ($script:balanceRequestStartedMs) { $script:balanceRequestStartedMs += [long]$shift.TotalMilliseconds }
         if ($script:lastStatusHeartbeatMs) { $script:lastStatusHeartbeatMs += [long]$shift.TotalMilliseconds }
+        $script:startupCutoffMs += [long]$shift.TotalMilliseconds
+        foreach ($entry in $script:activeWorkCohort.Values) {
+            foreach ($field in @('LastActiveSnapAtMs','ActiveTurnStartedAtMs','FirstActiveAtMs')) {
+                if ($entry[$field]) { $entry[$field] += [long]$shift.TotalMilliseconds }
+            }
+        }
     }
     $script:previousUiTick = $now
     $script:tickCounter++
+    if ($script:configRetryAt -and $now -ge $script:configRetryAt) { Save-PendingSliderConfig }
 
     # 0.0 Check graceful stop flag from stop-agent.ps1 (with freshness & startup timestamp guard)
     $stopFlag = Join-Path (Join-Path $BaseDir "runtime") "stop.flag"
-    if (Test-Path $stopFlag) {
+    if (Test-Path -LiteralPath $stopFlag) {
         $validStop = $false
         try {
-            $flagItem = Get-Item $stopFlag -ErrorAction SilentlyContinue
-            $rawTs = ([System.IO.File]::ReadAllText($stopFlag, [System.Text.Encoding]::UTF8)).Trim()
-            $flagMs = [long]0
-            $nowEpochMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-            if ([long]::TryParse($rawTs, [ref]$flagMs)) {
-                if ($flagMs -ge $script:AppStartTimeMs -and ($nowEpochMs - $flagMs) -le 60000) { $validStop = $true }
-            } elseif ($flagItem) {
-                $flagMtimeMs = ([DateTimeOffset]$flagItem.LastWriteTimeUtc).ToUnixTimeMilliseconds()
-                if ($flagMtimeMs -ge $script:AppStartTimeMs -and (([DateTime]::UtcNow - $flagItem.LastWriteTimeUtc).TotalSeconds -le 60)) { $validStop = $true }
+            $rawTs = [IO.File]::ReadAllText($stopFlag).Trim()
+            $flagMs = 0L
+            if (-not [long]::TryParse($rawTs, [ref]$flagMs)) {
+                $flagMs = ([DateTimeOffset][IO.File]::GetLastWriteTimeUtc($stopFlag)).ToUnixTimeMilliseconds()
             }
+            # Elapsed time survives wall-clock changes without altering the PID start timestamp.
+            $ageMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $flagMs
+            $validStop = $ageMs -ge -2000 -and $ageMs -le 60000 -and $ageMs -le $script:appUptime.ElapsedMilliseconds
         } catch {}
-        try { Remove-Item $stopFlag -Force -ErrorAction SilentlyContinue } catch {}
+        Remove-Item -LiteralPath $stopFlag -Force -ErrorAction SilentlyContinue
         if ($validStop) {
             Write-PetLog "Received graceful stop signal (stop.flag). Closing window..."
             Request-AgentPetExit
             return
         } else {
-            Write-PetLog "Ignored stale stop.flag from before current process start."
+            Write-PetLog "Ignored stop.flag outside the valid time window."
         }
     }
 
     # 0. Check wake flag from duplicate launch (recover bounds + bring to front + bounce)
     $wakeFlag = Join-Path $BaseDir "wake.flag"
-    if (Test-Path $wakeFlag) {
-        try { Remove-Item $wakeFlag -Force -ErrorAction SilentlyContinue } catch {}
+    if (($script:wakeEvent -and $script:wakeEvent.WaitOne(0)) -or (Test-Path -LiteralPath $wakeFlag)) {
+        try { Remove-Item -LiteralPath $wakeFlag -Force -ErrorAction SilentlyContinue } catch {}
         Write-PetLog "Received wake signal from second launch. Restoring visibility and position."
         # Unified character visible boundary constraint (allowing legal negative Top at screen top edge)
         Clamp-CharacterWindowPosition
@@ -10254,6 +10293,7 @@ $Timer.Add_Tick({
     }
 
     # 4. Refresh quota reset countdown labels every ~15 seconds (respecting refresh window P2-2)
+    if (($script:tickCounter % 60) -eq 0 -and $script:lastClaudeQuotaObj.ok -and -not $script:claudeQuotaRequestTimeout) { Apply-ClaudeQuotaObject $script:lastClaudeQuotaObj }
     if (($script:tickCounter % 60) -eq 0 -and $script:lastQuotaObject -and $script:refreshingUntil -eq [DateTime]::MinValue) {
         Apply-QuotaObject $script:lastQuotaObject
     }
@@ -10272,7 +10312,9 @@ $Timer.Add_Tick({
 })
 
 # Initial Window Setup
+$savedLeft = $Config.Left; $savedTop = $Config.Top
 Update-Scale
+$Config.Left = $savedLeft; $Config.Top = $savedTop
 Update-BubbleScale
 Update-FontScale
 Update-Theme
@@ -10302,7 +10344,7 @@ $Window.Add_Loaded({
     Sync-AgentPetTopmost -Force
     Start-AgentMonitor
     $Timer.Start()
-    if ([bool]$Config.StartHidden) {
+    if ($script:NotifyIcon -and $script:NotifyIcon.Visible -and [bool]$Config.StartHidden) {
         Set-AgentPetWindowVisible $false
         Update-TrayTooltip -Force
         return
@@ -10314,7 +10356,7 @@ $Window.Add_Loaded({
 })
 
 $Window.Add_ContentRendered({
-    if ([bool]$Config.StartHidden) {
+    if ($script:NotifyIcon -and $script:NotifyIcon.Visible -and [bool]$Config.StartHidden) {
         Set-AgentPetWindowVisible $false
         Update-TrayTooltip -Force
     }
@@ -10348,22 +10390,29 @@ $Window.Add_Closed({
         }
     }
     # Clean up temporary flag files & verified PID files (P0-1)
+    foreach ($flag in @($RefreshFlagPath, $RefreshBalanceFlagPath, $RefreshClaudeQuotaFlagPath)) {
+        try { [IO.File]::Delete($flag) }
+        catch { Write-PetLog "Could not remove $([IO.Path]::GetFileName($flag)): $($_.Exception.Message)" }
+    }
     try {
-        if (Test-Path $RefreshFlagPath)        { Remove-Item -Path $RefreshFlagPath -Force -ErrorAction SilentlyContinue }
-        if (Test-Path $RefreshBalanceFlagPath) { Remove-Item -Path $RefreshBalanceFlagPath -Force -ErrorAction SilentlyContinue }
-    } catch {}
-    try {
-        if (Test-Path $script:MonPidPath) {
-            if (-not $script:MonitorProc -or $script:MonitorProc.HasExited) {
-                Remove-Item $script:MonPidPath -Force -ErrorAction SilentlyContinue
+        # Forced termination skips Node's exit callback. Only remove the child we started.
+        if ($script:MonitorProc -and $script:MonitorProc.HasExited -and [IO.File]::Exists($script:MonPidPath)) {
+            $raw = [IO.File]::ReadAllText($script:MonPidPath).Trim()
+            $ownsMarker = $raw -eq [string]$script:MonitorProc.Id
+            if ($raw.StartsWith('{')) {
+                $record = $raw | ConvertFrom-Json -ErrorAction Stop; $owner = $record.pid
+                $ownsMarker = ($owner -is [int] -or $owner -is [long]) -and $owner -eq $script:MonitorProc.Id
+                if ($record.generation -and $record.generation -ne $script:monitorGeneration) { $ownsMarker = $false }
             }
+            if ($ownsMarker) { [IO.File]::Delete($script:MonPidPath) }
         }
     } catch {}
     try {
-        if (Test-Path $script:AppPidPath) {
+        if (Test-Path -LiteralPath $script:AppPidPath) {
             Remove-Item $script:AppPidPath -Force -ErrorAction SilentlyContinue
         }
     } catch {}
+    if ($script:wakeEvent) { $script:wakeEvent.Dispose() }
     foreach ($handle in $script:InstanceMutexes) { $handle.Dispose() }
     Write-PetLog "Window Closed event completed."
 })

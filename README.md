@@ -31,10 +31,10 @@ AgentPet 是一款 Windows 桌宠，支持联动 **Antigravity（反重力）、
 
 ## 🚀 下载与使用
 
-前往 [v2.0.2 发布页](https://github.com/uoweme325/AgentPet/releases/tag/v2.0.2) 下载：
+前往 [v2.1.0 发布页](https://github.com/uoweme325/AgentPet/releases/tag/v2.1.0) 下载：
 
-- **日常使用**：[Windows 便携版](https://github.com/uoweme325/AgentPet/releases/download/v2.0.2/AgentPet_v2.0.2.zip)
-- **源码与测试**：[源码与测试包](https://github.com/uoweme325/AgentPet/releases/download/v2.0.2/AgentPet-v2.0.2-GitHub.zip)
+- **日常使用**：[Windows 便携版](https://github.com/uoweme325/AgentPet/releases/download/v2.1.0/AgentPet_v2.1.0.zip)
+- **源码与测试**：[源码与测试包](https://github.com/uoweme325/AgentPet/releases/download/v2.1.0/AgentPet-v2.1.0-GitHub.zip)
 
 解压后双击 **`启动 AgentPet.bat`**。需要桌面快捷方式时，运行 **`创建桌面快捷方式.bat`**。
 
@@ -50,7 +50,31 @@ AgentPet 是一款 Windows 桌宠，支持联动 **Antigravity（反重力）、
 
 DSH 发出权限请求时，桌宠显示「等待确认」。如果会话一直没有决定或结束事件，提醒会在请求发出 30 分钟后自动收起。这个期限只影响桌宠的提醒，审批本身仍由 DSH 管理。
 
-## 🐾 v2.0.2 · 提醒更及时，运行更轻快
+## AgentPet v2.1.0
+
+### 🔔 提问和审批提醒
+
+- 减少长对话中漏掉 Codex 回复、反重力和 Claude Code 提问的情况。
+- 反重力同时有多个会话提问时，切换提醒会保留对应的问题详情。同一问题补充详情时不会重复响铃。
+- DeepSeek Harness 刚回答完一个问题又收到新问题时，桌宠能及时显示新问题。新会话的审批提醒也更及时。
+
+### 🪟 工作状态与窗口切换
+
+- 修复旧记录让 Codex 重新显示「思考中」、反重力报错后又显示旧任务仍在工作的问题。
+- DeepSeek Harness 同时执行多个工具时，气泡里的工具名称和耗时对应同一次调用。
+- 点击气泡时会同时检查可见和隐藏的窗口。多个窗口无法区分时，桌宠会提示手动切换。
+- 工作中切换默认看板或印章样式时，保留当前工作气泡。闲聊时可以直接切换到额度和余额看板。
+
+### ⚙️ 后台运行与设置
+
+- 减少重复读取闲置会话日志和重复查询 Codex 额度。Claude Code 会话文件没读完整时，下一次检查会重新读取。
+- 保存设置时备份上一份有效配置。个别额度开关异常时，保留角色和其他正常设置。
+- 修复调整系统时间后桌宠可能无法正常退出的问题，减少退出后残留的后台进程。
+
+
+[查看 v2.1.0 发布说明与校验文件](https://github.com/uoweme325/AgentPet/releases/tag/v2.1.0)
+
+## 📝 v2.0.2 更新日志
 
 ### 🔔 工作状态与提醒
 

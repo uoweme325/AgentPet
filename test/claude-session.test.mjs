@@ -87,6 +87,10 @@ try {
   assert.equal(st.completion.source, 'Claude Code');
   assert.equal(st.completion.strictTurnEnd, true);
   assert.equal(st.completion.outcome, 'completed');
+  const duplicate = JSON.stringify({type:'user',timestamp:iso(-1000),message:{content:[{type:'tool_result',tool_use_id:'tu3',content:'approved'}]}});
+  const duplicateResultState = parseClaudeSessionJsonl([...lines,duplicate],{rawId:'sess-1.jsonl',now:baseNow});
+  assert.equal(duplicateResultState.state,'success');
+  assert.equal(duplicateResultState.completion.eventId,st.completion.eventId);
 
   // After TERMINAL_HOLD_MS (8s), completed session expires cleanly
   const expired = parseClaudeSessionJsonl(lines, { rawId: 'sess-1.jsonl', now: baseNow + 12_000 });
@@ -250,8 +254,16 @@ try {
   writeSession(path.join(cacheProject, 'latest.jsonl'), [event('assistant', 0, [read])], baseNow + 2_000);
   boundedMon.check(baseNow + 8_000);
   assert.equal(boundedMon.check(baseNow + 8000)?.state, 'waiting', 'keep the ninth pending question');
+  writeSession(cacheFile, [event('assistant', 0, [{ ...question, padding:'x'.repeat(140000) }]), ...Array(500).fill(JSON.stringify({type:'progress',padding:'m'.repeat(220)})), '{}'], baseNow);
   const cold = new ClaudeSessionMonitor({ projectsDir: cacheRoot });
   assert.equal(cold.check(baseNow + 8000)?.state, 'waiting', 'discover older prompts at startup');
+  const shortRead = new ClaudeSessionMonitor({ projectsDir: cacheRoot });
+  const originalRead = fs.readSync;
+  try {
+    fs.readSync = (...args) => originalRead(...args) - 1;
+    shortRead.check(baseNow + 8000);
+  } finally { fs.readSync = originalRead; }
+  assert.equal(shortRead.check(baseNow + 11000)?.state, 'waiting', 'retry on unchanged fingerprint after short read');
   writeSession(cacheFile, [event('assistant', 0, [plan])]);
   assert.equal(boundedMon.check(baseNow + 8100)?.state, 'approval');
   writeSession(cacheFile, [event('assistant', 0, [plan]), event('user', 8200, [result(plan.id)])]);

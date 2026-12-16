@@ -105,18 +105,21 @@ try {
     const source = fs.readFileSync(path.join(repoRoot, 'runtime', 'agent-monitor.mjs'), 'utf8');
     assert.ok(source.includes('  monitor.start();'));
     const pidFile = path.join(runtime, 'monitor.pid');
-    for (const mode of ['SIGINT', 'SIGTERM', 'foreign', 'fatal']) {
+    const keep = { foreign: JSON.stringify({ pid: process.pid }), foreignPlain: String(process.pid), malformed: '{bad' };
+    for (const mode of ['SIGINT', 'SIGTERM', 'fatal', 'plain', 'bom', ...Object.keys(keep)]) {
       // Use the daemon's own handlers on Windows without starting real agent scans.
       const probe = "if (JSON.parse(fs.readFileSync(monPidPath)).pid !== process.pid) throw Error('missing pid');\n" +
         "for (const sig of ['SIGTERM','SIGINT']) if (process.listenerCount(sig) !== 1) throw Error('duplicate handler');\n" +
-        (mode === 'foreign' ? "fs.writeFileSync(monPidPath, JSON.stringify({pid:process.ppid}));" : '') +
-        (mode === 'fatal' ? "throw Error('daemon-failure')" : "process.emit('" + (mode === 'foreign' ? 'SIGTERM' : mode) + "')");
+        (mode === 'plain' ? "fs.writeFileSync(monPidPath, String(process.pid));" : '') +
+        (mode === 'bom' ? "fs.writeFileSync(monPidPath, '\\uFEFF' + JSON.stringify({pid:process.pid}));" : '') +
+        (keep[mode] ? "fs.writeFileSync(monPidPath, " + JSON.stringify(keep[mode]) + ");" : '') +
+        (mode === 'fatal' ? "throw Error('daemon-failure')" : "process.emit('" + (mode === 'SIGINT' ? 'SIGINT' : 'SIGTERM') + "')");
       fs.writeFileSync(entry, source.replace('  monitor.start();', () => probe));
       const child = spawnSync(nodeExe, [entry, '--parent-pid', String(process.pid)], { encoding: 'utf8', timeout: 10000 });
       assert.equal(child.status, mode === 'fatal' ? 1 : 0, child.stderr);
       if (mode === 'fatal') assert.match(child.stderr, /daemon-failure/);
-      if (mode === 'foreign') {
-        assert.equal(JSON.parse(fs.readFileSync(pidFile)).pid, process.pid);
+      if (keep[mode]) {
+        assert.equal(fs.readFileSync(pidFile, 'utf8'), keep[mode], mode);
         fs.unlinkSync(pidFile);
       } else assert.ok(!fs.existsSync(pidFile), mode);
     }

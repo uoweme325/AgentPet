@@ -17,6 +17,7 @@ try {
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(testDir, '..');
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agentpet-task-sound-'));
+process.env.AGENTPET_TEST_ROOT = tmpRoot;
 const tmpLogFile = path.join(tmpRoot, 'test-monitor.log');
 
 process.argv.push('--log-file', tmpLogFile);
@@ -352,8 +353,9 @@ try {
     ], tLag + 50);
     const dshLag = envDshLog.m.checkDsh(tLag + 100);
     const lagSnap = dshLag?.sessions?.find(s => s.rawId === 'session-lag.json');
-    assert.equal(lagSnap?.completion?.strictTurnEnd, false, 'T4b: newer open turn/start in log must block stale completion');
-    assert.equal(lagSnap?.completion?.outcome, 'step_only');
+    assert.equal(lagSnap?.state, 'thinking', 'T4b: newer open turn/start must supersede the ended turn');
+    assert.equal(lagSnap.turnId, 'dsh-turn:2');
+    assert.equal(lagSnap.completion, undefined, 'T4b: no completion from the previous turn');
 
     // Late-arriving durable log turn/end while projcache content & mtime stay completely unchanged
     const verifyLateDshLogArrival = (sid, turnNum, endReason, expectedState, expectedOutcome) => {

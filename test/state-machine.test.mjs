@@ -17,6 +17,7 @@ try {
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(testDir, '..');
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agentpet-state-test-'));
+process.env.AGENTPET_TEST_ROOT = tmpRoot;
 const tmpLogFile = path.join(tmpRoot, 'test-monitor.log');
 
 // 导入前注入隔离日志路径（§6 第 5 条：禁止污染生产 runtime-error.log）
@@ -105,6 +106,23 @@ try {
     dispatchRuntimeWrite,
     pendingWrites
   } = await import('../runtime/agent-monitor.mjs');
+  for (const mode of ['db','transcript']) {
+    const env=createIsolatedMonitor('pair-'+mode,{AgentMonitor});
+    const tick=Date.now()-20000;
+    const write=(id,at,done=false)=>{
+      const label='question-'+id;
+      if(mode==='db') writeAgDbFixture(path.join(env.agDb,id+'.db'),[{idx:28,step_type:132,status:done?5:2,metadata:{toolName:'ask_question',toolSummary:label}}],at);
+      else writeAgTranscriptFixture(env.agBrain,id,done?[{type:'USER_INPUT',content:'answered',step_index:29}]:
+        [{type:'PLANNER_RESPONSE',status:'DONE',step_index:27,tool_calls:[{name:'ask_question',id,args:{question:label}}]}],at);
+    };
+    for(const [i,id,expected] of [[0,'a','a'],[1,'b','b'],[2,'a','b'],[3,'b','a']]){
+      const at=tick+i*3000;
+      write(id,at,i===3);
+      const current=env.m.checkAntigravity(at+100);
+      assert.equal(current?.questionId,expected+':28',mode+' identity '+i);
+      assert.ok(current.taskDetail?.includes('question-'+expected),mode+' detail '+i);
+    }
+  }
 
   const weekly = { usedPercent: 58, windowDurationMins: 10080 };
   const fiveHour = { usedPercent: 15, windowDurationMins: 300 };
@@ -944,9 +962,10 @@ $wakeIdx = $rawPs1.IndexOf('# 0. Check wake flag from duplicate launch')
 if ($flagIdx -lt 0 -or $wakeIdx -lt 0) { throw "Cannot locate stop.flag block in AgentPet.ps1" }
 $flagBlock = $rawPs1.Substring($flagIdx, $wakeIdx - $flagIdx)
 
-function Invoke-StopFlagCheck([string]$content, [DateTime]$lastWriteUtc, [long]$appStartMs) {
+function Invoke-StopFlagCheck([string]$content, [DateTime]$lastWriteUtc, [long]$uptimeMs, [long]$rollbackMs = 0) {
     $BaseDir = $emptyDir
-    $script:AppStartTimeMs = $appStartMs
+    $script:AppStartTimeMs = $nowMs - $uptimeMs + $rollbackMs
+    $script:appUptime = @{ ElapsedMilliseconds = $uptimeMs }
     $script:exitCalled = $false
     $script:loggedMsg = ""
     $fPath = Join-Path (Join-Path $BaseDir "runtime") "stop.flag"
@@ -961,14 +980,26 @@ function Invoke-StopFlagCheck([string]$content, [DateTime]$lastWriteUtc, [long]$
 
 $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
 # (1) 早于本次启动时刻的时间戳 -> 忽略并清理文件
-$rOld = Invoke-StopFlagCheck (($nowMs - 5000).ToString()) ([DateTime]::UtcNow) $nowMs
+$rOld = Invoke-StopFlagCheck (($nowMs - 5000).ToString()) ([DateTime]::UtcNow) 1000
 if ($rOld.Exited -or $rOld.FileExists) { throw "13f old timestamp should be ignored and deleted" }
 # (2) 无法解析数字且文件修改时间超过 60 秒 -> 忽略并清理文件
-$rBadOld = Invoke-StopFlagCheck "corrupted" ([DateTime]::UtcNow.AddSeconds(-120)) ($nowMs - 200000)
+$rBadOld = Invoke-StopFlagCheck "corrupted" ([DateTime]::UtcNow.AddSeconds(-120)) 200000
 if ($rBadOld.Exited -or $rBadOld.FileExists) { throw "13f non-numeric >60s should be ignored and deleted" }
 # (3) 晚于或等于本次启动时刻的新鲜时间戳 -> 正常触发退出并清理文件
-$rFresh = Invoke-StopFlagCheck (($nowMs + 100).ToString()) ([DateTime]::UtcNow) $nowMs
+$rFresh = Invoke-StopFlagCheck (($nowMs + 100).ToString()) ([DateTime]::UtcNow) 20000
 if ((-not $rFresh.Exited) -or $rFresh.FileExists) { throw "13f fresh timestamp should trigger Request-AgentPetExit" }
+
+# The wall clock moved back an hour after launch. Only events during this instance's lifetime are valid.
+$rRollback = Invoke-StopFlagCheck ($nowMs.ToString()) ([DateTime]::UtcNow) 20000 3600000
+if (!$rRollback.Exited -or $rRollback.FileExists) { throw "13f recent stop lost after clock rollback" }
+$rBefore = Invoke-StopFlagCheck (($nowMs - 30000).ToString()) ([DateTime]::UtcNow) 20000 3600000
+if ($rBefore.Exited -or $rBefore.FileExists) { throw "13f pre-launch stop accepted after rollback" }
+$rFuture = Invoke-StopFlagCheck (($nowMs + 3600000).ToString()) ([DateTime]::UtcNow) 20000
+if ($rFuture.Exited -or $rFuture.FileExists) { throw "13f future timestamp accepted" }
+$rLegacy = Invoke-StopFlagCheck "legacy" ([DateTime]::UtcNow.AddSeconds(-1)) 20000 3600000
+if (!$rLegacy.Exited -or $rLegacy.FileExists) { throw "13f recent legacy flag lost after rollback" }
+$rFutureFile = Invoke-StopFlagCheck "legacy" ([DateTime]::UtcNow.AddHours(1)) 20000
+if ($rFutureFile.Exited -or $rFutureFile.FileExists) { throw "13f future mtime accepted" }
 
 Write-Output "WO36_VERIFIED_OK"
 `;
@@ -1981,10 +2012,21 @@ Write-Output "WO36_VERIFIED_OK"
     const reportedResultAt = failedAt + 2500;
     // Leave a full 2 s source-scan interval after the late result sample.
     const resumedAt = reportedResultAt + 2500;
-    const ask = { step_index: 27, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'ask_question', id: 'choice' }] };
+    const ask = { step_index: 27, type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'ask_question', id: 'choice', args: {question:'Pick a color'} }] };
     const failed = { step_index: 28, type: 'GENERIC', status: 'ERROR', call_id: 'choice' };
     const nextTool = { step_index: 29, type: 'PLANNER_RESPONSE', status: 'RUNNING', tool_calls: [{ name: 'run_command' }] };
     const questionStep = { idx: 28, step_type: 132, status: 2, metadata: { toolName: 'ask_question' } };
+    const stale = createIsolatedMonitor('error-over-older-db', { AgentMonitor });
+    const oldDb = path.join(stale.agDb, 'old.db');
+    const tool = {idx: 28, step_type: 132, status: 2, metadata: {toolName:'run_command'}};
+    writeAgDbFixture(oldDb, [tool], startedAt);
+    assert.equal(stale.m.checkAntigravity(startedAt + 100)?.state, 'working');
+    writeAgTranscriptFixture(stale.agBrain, 'old', [{type:'ERROR_MESSAGE', step_index:29, content:'error'}], failedAt);
+    assert.equal(stale.m.checkAntigravity(failedAt + 100)?.state, 'error');
+    assert.equal(stale.m.checkAntigravity(failedAt + 10000), null, 'old DB work stays closed after error expiry');
+    writeAgDbFixture(oldDb, [{...tool,idx:30}], failedAt + 13000);
+    assert.equal(stale.m.checkAntigravity(failedAt + 13100)?.state, 'working');
+
 
     for (const mode of ['transcript-only', 'stale-db', 'db-only', 'db-reports-result']) {
       const env = createIsolatedMonitor('s20-error-' + mode, { AgentMonitor });
@@ -2049,6 +2091,7 @@ Write-Output "WO36_VERIFIED_OK"
     writeAgTranscriptFixture(concurrent.agBrain, 'second', [ask], resumedAt + 1200);
     assert.strictEqual(scanAt(resumedAt + 1300)?.questionId, second.questionId, 'transcript handoff must preserve the notified question identity');
 
+    assert.equal(updates.at(-1).taskDetail, 'Pick a color', 'concurrent question keeps transcript detail');
     console.log('[PASS] Scenario 20: Antigravity question failure and concurrent DB-first notification');
   }
 

@@ -21,11 +21,37 @@ const STATE_PRIORITY = {
   success: 20
 };
 
+export function redactDetailSecrets(text) {
+  if (!text) return '';
+  let s = String(text);
+  // 1. Bearer tokens (case-insensitive, supports quotes & bare tokens)
+  s = s.replace(/(\bBearer[ \t]+)(?:(["'])(?:(?!\2)[^\r\n]){6,}\2|[^\s"'`]{6,})/gi, (_, prefix, quote) => {
+    return quote ? `${prefix}${quote}[REDACTED]${quote}` : `${prefix}[REDACTED]`;
+  });
+  // 2. Major API key & VCS token prefixes
+  s = s.replace(/\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}\b/gi, 'sk-[REDACTED]');
+  s = s.replace(/\b(?:gh[pousr]_|github_pat_|glpat-)[A-Za-z0-9_-]{8,}\b/gi, '[REDACTED_TOKEN]');
+  // 3. URL basic auth user:pass@
+  s = s.replace(/(https?:\/\/)([^:\s/@]+):([^@\s/@]+)@/gi, '$1[REDACTED]@');
+  // 4. Named credential assignments (= or :) with optional quotes
+  s = s.replace(
+    /(["']?\b(?:DEEPSEEK_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|API[-_]?KEY|ACCESS[-_]?TOKEN|AUTH[-_]TOKEN|REFRESH[-_]TOKEN|SECRET[-_]KEY|CLIENT[-_]SECRET|PASSWORD|SECRET|TOKEN)\b["']?\s*[:=]\s*)(?:(["'])(?:(?!\2)[^\r\n])+\2|[^\s,;'"`}\]]+)/gi,
+    (_, prefix, quote) => quote ? `${prefix}${quote}[REDACTED]${quote}` : `${prefix}[REDACTED]`
+  );
+  // 5. CLI credential flags (--api-key xyz, --token=xyz, --password 'abc', etc.)
+  s = s.replace(
+    /(--(?:api[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|secret[-_]?key|client[-_]?secret|password|token)\b(?:[ \t]+|[ \t]*=[ \t]*))(?:(["'])(?:(?!\2)[^\r\n])+\2|[^\s,;'"`}\]]+)/gi,
+    (_, prefix, quote) => quote ? `${prefix}${quote}[REDACTED]${quote}` : `${prefix}[REDACTED]`
+  );
+  return s;
+}
+
 function truncate(str, max = TASK_TEXT_MAX) {
   if (typeof str !== 'string') return '';
-  const clean = str.replace(/\s+/g, ' ').trim();
+  const clean = redactDetailSecrets(str).replace(/\s+/g, ' ').trim();
   if (!clean) return '';
-  return clean.length > max ? clean.slice(0, max - 1) + '…' : clean;
+  const chars = Array.from(clean);
+  return chars.length > max ? chars.slice(0, max - 1).join('') + '…' : clean;
 }
 
 function parseTimestampMs(ts) {
@@ -126,18 +152,27 @@ export function resolveClaudeProjectsDir(options = {}) {
   return path.join(cfgDir, 'projects');
 }
 
-function readTailLines(filePath, size, promptsOnly) {
-  const start = Math.max(0, size - TAIL_BYTES);
+function readTailLines(filePath, size, promptsOnly, limit = TAIL_BYTES) {
+  const start = Math.max(0, size - Math.min(limit + 1, 2097152));
   const len = size - start;
   if (len <= 0) return [];
   const fd = fs.openSync(filePath, 'r');
   try {
     const buf = Buffer.alloc(len);
     const bytesRead = fs.readSync(fd, buf, 0, len, start);
+    if (bytesRead !== len) throw new Error('Incomplete session read');
     let text = buf.subarray(0, bytesRead).toString('utf8').replace(/^\uFEFF/, '');
-    // A Unicode escape could encode a tool name. Parse those logs normally.
+    if (start > 0 && limit < 2097152) {
+      const firstNl = text.indexOf('\n');
+      const complete = firstNl < 0 ? '' : text.slice(firstNl + 1);
+      if (!complete.split('\n').some(line => {
+        try { return /^(user|assistant)$/.test(JSON.parse(line).type); } catch { return false; }
+      })) return readTailLines(filePath, size, promptsOnly, 2097152);
+    }
+    // Check for a prompt only after recovering a split tool name.
     if (promptsOnly && !/AskUserQuestion|ExitPlanMode|\\u/.test(text)) return [];
     const lines = text.split(/\r?\n/);
+
     if (start > 0 && lines.length > 0) {
       lines.shift(); // Drop potentially truncated leading partial line
     }
@@ -173,6 +208,7 @@ export function parseClaudeSessionJsonl(lines, {
   let lastStopReason = null;
   let latestCompletion = null;
   const pendingTools = new Map();
+  const answered = new Set(), owners = new Map();
   let questionId;
 
   const setState = (state, task, detail, at, toolId) => {
@@ -206,6 +242,8 @@ export function parseClaudeSessionJsonl(lines, {
     if (timestamp > now) recheckAt?.(now);
     const at = Math.min(timestamp, now);
     const content = entry.message?.content;
+    const parent = owners.get(entry.parentUuid);
+    if (at < turnStartedAtMs || (parent && parent !== turnId && (type === 'assistant' || (Array.isArray(content) && content.some(b => b?.type === 'tool_result'))))) continue;
 
     if (type === 'user') {
       let hasToolResult = false;
@@ -215,8 +253,9 @@ export function parseClaudeSessionJsonl(lines, {
         for (const blk of content) {
           if (!blk || typeof blk !== 'object') continue;
           if (blk.type === 'tool_result') {
+          if (blk.tool_use_id && answered.has(blk.tool_use_id)) continue;
             hasToolResult = true;
-            if (blk.tool_use_id) pendingTools.delete(blk.tool_use_id);
+          if (blk.tool_use_id) { answered.add(blk.tool_use_id); pendingTools.delete(blk.tool_use_id); }
           } else if (blk.type === 'text' && typeof blk.text === 'string' && blk.text.trim()) {
             hasUserText = true;
           }
@@ -241,6 +280,7 @@ export function parseClaudeSessionJsonl(lines, {
         lastStopReason = null;
         setState('thinking', '正在理解需求并构思方案…', null, at);
       }
+      if (entry.uuid) owners.set(entry.uuid, turnId);
       continue;
     }
 
@@ -252,6 +292,7 @@ export function parseClaudeSessionJsonl(lines, {
         turnId = String(entry.uuid || `t${turnSeq}`);
         turnStartedAtMs = at;
       }
+      if (entry.uuid) owners.set(entry.uuid, turnId);
 
       let foundThinking = false;
       let foundText = '';
@@ -262,6 +303,7 @@ export function parseClaudeSessionJsonl(lines, {
           if (blk.type === 'tool_use') {
             const info = summarizeClaudeTool(blk.name, blk.input);
             const id = blk.id || `${blk.name}:${at}`;
+          if (answered.has(id)) continue;
             const startedAt = pendingTools.get(id)?.at ?? at;
             pendingTools.set(id, { ...info, id, at: startedAt });
             if (info.state !== 'working' && startedAt + WAITING_MAX_AGE_MS > now) {
@@ -278,7 +320,13 @@ export function parseClaudeSessionJsonl(lines, {
       }
 
       const activeTool = selectPendingTool(pendingTools, now);
-      if (stopReason === 'end_turn' && pendingTools.size === 0) {
+      if (stopReason && !['end_turn','tool_use','stop_sequence'].includes(stopReason)) {
+        pendingTools.clear();
+        latestCompletion = null;
+        setState('error', stopReason === 'refusal' ? '请求被拒绝' : '回答未完成', truncate(foundText, DETAIL_MAX_CHARS), at);
+        continue;
+      }
+      if (['end_turn','stop_sequence'].includes(stopReason) && pendingTools.size === 0) {
         setState('success', truncate(foundText || '回答生成完成'), foundText ? truncate(foundText, DETAIL_MAX_CHARS) : null, at);
         const normTurn = `cc-turn:${turnId}`;
         latestCompletion = {

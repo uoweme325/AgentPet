@@ -7,6 +7,7 @@ import path from 'node:path';
 
 // 1. 初始化外层资源引用与自隔离日志路径
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agentpet-port-'));
+process.env.AGENTPET_TEST_ROOT = tmp;
 const tmpLog = path.join(tmp, 'test.log');
 
 if (!process.argv.includes('--log-file')) {

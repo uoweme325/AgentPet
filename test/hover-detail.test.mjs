@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const testLogRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agentpet-hover-log-'));
+process.env.AGENTPET_TEST_ROOT = testLogRoot;
 if (!process.argv.includes('--log-file')) {
   process.argv.push('--log-file', path.join(testLogRoot, 'monitor.log'));
 }

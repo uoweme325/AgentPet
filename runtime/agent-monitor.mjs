@@ -10,7 +10,7 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { ClaudeQuotaPoller } from './claude-quota.mjs';
-import { ClaudeSessionMonitor } from './claude-session.mjs';
+import { ClaudeSessionMonitor, redactDetailSecrets } from './claude-session.mjs';
 
 const require = createRequire(import.meta.url);
 let DatabaseSync = null;
@@ -20,7 +20,7 @@ try {
 
 const argOf = name => { const i = process.argv.indexOf(name); return i !== -1 ? process.argv[i + 1] : null; };
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const logPath = argOf('--log-file') || path.join(appDir, 'runtime-error.log');
+const logPath = argOf('--log-file') || path.join(process.env.AGENTPET_TEST_ROOT || appDir, 'runtime-error.log');
 
 function getLocalTimestamp() {
   const d = new Date();
@@ -48,6 +48,7 @@ function rotateLogIfNeeded() {
 
 function writeErrorLog(msg) {
   try {
+    msg = redactDetailSecrets(msg).split('\n')[0].slice(0,300);
     rotateLogIfNeeded();
     const timestamp = getLocalTimestamp();
     const line = `[${timestamp}] [AgentMonitor PID ${process.pid}] ${msg}\n`;
@@ -382,13 +383,14 @@ const WORK_STATUS_TEXTS = WORK_STATUS_TEXTS_BY_CHARACTER.claude;
 
 function truncate(text, max = TASK_TEXT_MAX) {
   if (!text) return '';
-  const s = String(text).replace(/\s+/g, ' ').trim();
-  return s.length > max ? s.slice(0, max - 1) + '…' : s;
+  const s = redactDetailSecrets(text).replace(/\s+/g, ' ').trim();
+  const chars = Array.from(s);
+  return chars.length > max ? chars.slice(0,max - 1).join('') + '…' : s;
 }
 
 function cleanSummary(text) {
   if (!text) return '';
-  let s = String(text).replace(/^["']|["']$/g, '').trim();
+  let s = redactDetailSecrets(text).replace(/^["']|["']$/g, '').trim();
   s = s.replace(/\\/g, '/');
   if (s.length > 50 && s.includes('/')) {
     s = path.basename(s);
@@ -408,30 +410,7 @@ function normalizeDetailWhitespace(text) {
   return s;
 }
 
-function redactDetailSecrets(text) {
-  if (!text) return '';
-  let s = String(text);
-  // 1. Bearer tokens (case-insensitive, supports quotes & bare tokens)
-  s = s.replace(/(\bBearer[ \t]+)(?:(["'])(?:(?!\2)[^\r\n]){6,}\2|[^\s"'`]{6,})/gi, (_, prefix, quote) => {
-    return quote ? `${prefix}${quote}[REDACTED]${quote}` : `${prefix}[REDACTED]`;
-  });
-  // 2. Major API key & VCS token prefixes
-  s = s.replace(/\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}\b/gi, 'sk-[REDACTED]');
-  s = s.replace(/\b(?:gh[pousr]_|github_pat_|glpat-)[A-Za-z0-9_-]{8,}\b/gi, '[REDACTED_TOKEN]');
-  // 3. URL basic auth user:pass@
-  s = s.replace(/(https?:\/\/)([^:\s/@]+):([^@\s/@]+)@/gi, '$1[REDACTED]@');
-  // 4. Named credential assignments (= or :) with optional quotes
-  s = s.replace(
-    /(["']?\b(?:DEEPSEEK_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|API[-_]KEY|ACCESS[-_]TOKEN|AUTH[-_]TOKEN|REFRESH[-_]TOKEN|SECRET[-_]KEY|CLIENT[-_]SECRET|PASSWORD|TOKEN)\b["']?\s*[:=]\s*)(?:(["'])(?:(?!\2)[^\r\n])+\2|[^\s,;'"`}\]]+)/gi,
-    (_, prefix, quote) => quote ? `${prefix}${quote}[REDACTED]${quote}` : `${prefix}[REDACTED]`
-  );
-  // 5. CLI credential flags (--api-key xyz, --token=xyz, --password 'abc', etc.)
-  s = s.replace(
-    /(--(?:api[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|secret[-_]?key|client[-_]?secret|password|token)\b(?:[ \t]+|[ \t]*=[ \t]*))(?:(["'])(?:(?!\2)[^\r\n])+\2|[^\s,;'"`}\]]+)/gi,
-    (_, prefix, quote) => quote ? `${prefix}${quote}[REDACTED]${quote}` : `${prefix}[REDACTED]`
-  );
-  return s;
-}
+
 
 function truncateCodePoints(text, max = DETAIL_MAX_CODE_POINTS, suffix = DETAIL_TRUNCATE_SUFFIX) {
   if (!text) return '';
@@ -707,7 +686,7 @@ function atomicWriteJson(filePath, data, silent = false) {
     return true;
   } catch (err) {
     if (!silent) {
-      writeErrorLog(`atomicWriteJson failed for ${path.basename(filePath)}: ${err.message}`);
+      writeErrorLog(`atomicWriteJson failed for ${path.basename(filePath)}: ${err?.name}`);
     }
     try { fs.unlinkSync(tmpPath); } catch {}
     return false;
@@ -736,12 +715,12 @@ function flushPendingWrites(now = Date.now()) {
       continue;
     }
     item.attempts += 1;
-    if (item.attempts > 2) {
+    if (item.attempts > 2 && !(item.payload.type === 'work_status' && (!item.payload.state || item.payload.state === 'idle')) && !/^runtime-(claude-quota|quota|balance)\.json$/.test(path.basename(filePath))) {
       pendingWrites.delete(filePath);
       writeErrorLog(`write retry exhausted for ${path.basename(filePath)}, giving up (${item.json.length} bytes); file may be stale`);
       continue;
     }
-    item.nextAt = now + 100 * item.attempts;
+    item.nextAt = now + Math.min(5000,100 * item.attempts);
   }
 }
 
@@ -844,7 +823,7 @@ function resolveCodexCli() {
     try {
       if (p && fs.existsSync(p)) {
         const st = fs.statSync(p);
-        candidates.push({ file: p, mtime: st.mtimeMs });
+        if (st.isFile() && /\.exe$/i.test(p) && !candidates.some(f=>f.toLowerCase() === p.toLowerCase())) candidates.push(p);
       }
     } catch {}
   };
@@ -854,7 +833,7 @@ function resolveCodexCli() {
   try {
     if (fs.existsSync(openAiBin)) {
       checkFile(path.join(openAiBin, 'codex.exe'));
-      for (const ent of fs.readdirSync(openAiBin, { withFileTypes: true })) {
+      for (const ent of fs.readdirSync(openAiBin, { withFileTypes: true }).sort((a,b)=>b.name.localeCompare(a.name,'en',{numeric:true}))) {
         if (ent.isDirectory()) {
           checkFile(path.join(openAiBin, ent.name, 'codex.exe'));
         }
@@ -885,6 +864,7 @@ function resolveCodexCli() {
   } catch {}
 
   // 4. System PATH via where.exe
+  if (candidates.length) return candidates;
   try {
     const out = execSync('where.exe codex.exe codex', { env: getCleanSubprocessEnv(), encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'] });
     for (const line of out.split(/\r?\n/)) {
@@ -892,8 +872,8 @@ function resolveCodexCli() {
     }
   } catch {}
 
-  candidates.sort((a, b) => b.mtime - a.mtime);
-  return candidates.length > 0 ? candidates[0].file : null;
+
+  return candidates.slice(0,1);
 }
 
 function parseQuotaWindows(limit, planLabel) {
@@ -980,6 +960,7 @@ function queryCodexRateLimits(cliPath, timeoutMs = 12000) {
     }
 
     proc.on('error', () => done(null));
+    for (const stream of [proc.stdin, proc.stdout, proc.stderr]) stream.on('error', () => done(null));
     proc.on('close', () => done(null));
     proc.stderr.on('data', () => {});
 
@@ -988,6 +969,7 @@ function queryCodexRateLimits(cliPath, timeoutMs = 12000) {
     };
 
     rl = readline.createInterface({ input: proc.stdout });
+    rl.on('error', () => done(null));
     rl.on('line', line => {
       if (finished || !line || line.length > 1024 * 1024) return;
       let m;
@@ -1013,7 +995,7 @@ function queryCodexRateLimits(cliPath, timeoutMs = 12000) {
     send({
       id: 1,
       method: 'initialize',
-      params: { clientInfo: { name: 'agent_pet', title: 'AgentPet', version: '2.0.0' } }
+      params: { clientInfo: { name: 'agent_pet', title: 'AgentPet', version: '2.1.0' } }
     });
   });
 }
@@ -1130,9 +1112,7 @@ function resolveCodexTurnAnchor(lines, endIndex, fallbackTs) {
   if (!turnStartedAtMs && Number.isFinite(Number(fallbackTs)) && Number(fallbackTs) > 0) {
     turnStartedAtMs = Number(fallbackTs);
   }
-  if (endTs > 0 && turnStartedAtMs > endTs) {
-    turnStartedAtMs = endTs;
-  }
+
 
   let turnOrdinal = 0;
   for (let j = 0; j < turnStartIdx; j++) {
@@ -1156,6 +1136,7 @@ function resolveCodexTurnAnchor(lines, endIndex, fallbackTs) {
 
 function inspectCodexTurnLifecycle(lines) {
   const turns = [];
+  const starts = new Set();
   for (let j = 0; j < lines.length; j++) {
     const raw = lines[j];
     if (!raw || (!raw.includes('task_started') && !raw.includes('turn_started') &&
@@ -1171,11 +1152,13 @@ function inspectCodexTurnLifecycle(lines) {
     const evTs = (Number.isFinite(parsedTs) && parsedTs > 0) ? parsedTs : 0;
 
     if (k === 'task_started' || k === 'turn_started') {
+      if (tid && starts.has(tid)) continue;
+      if (tid) starts.add(tid);
       turns.push({ idx: j, turnId: tid, ts: evTs, closed: false });
     } else if (k === 'task_complete' || k === 'turn_complete' || k === 'turn_aborted') {
       if (tid) {
         for (let t = turns.length - 1; t >= 0; t--) {
-          if (!turns[t].closed && turns[t].turnId === tid) {
+          if (!turns[t].closed && turns[t].turnId === tid && (!evTs || evTs >= turns[t].ts)) {
             turns[t].closed = true;
             break;
           }
@@ -1191,7 +1174,8 @@ function inspectCodexTurnLifecycle(lines) {
     }
   }
 
-  const latestOpenTurn = [...turns].reverse().find(t => !t.closed) || null;
+  const latestTurn = turns.at(-1);
+  const latestOpenTurn = latestTurn && !latestTurn.closed ? latestTurn : null;
   let fallbackOpenTurnId = '';
   if (latestOpenTurn && !latestOpenTurn.turnId) {
     let ordinal = 0;
@@ -1211,6 +1195,7 @@ function inspectCodexTurnLifecycle(lines) {
   }
   return {
     latestOpenTurn,
+    latestTurn,
     activeTurnId: latestOpenTurn ? (latestOpenTurn.turnId ? `id:${latestOpenTurn.turnId}` : fallbackOpenTurnId) : '',
     activeTurnStartedAtMs: latestOpenTurn?.ts || 0
   };
@@ -1219,6 +1204,7 @@ function inspectCodexTurnLifecycle(lines) {
 function isStateFresh(state, now) {
   if (!state || !state.state) return false;
   const age = now - (state.at || 0);
+  if (age < -10000) return false;
   if (state.source === 'DSH' && age < -DSH_APPROVAL_FUTURE_TOLERANCE_MS) return false;
   if (state.source === 'Claude Code' && age < 0) return false;
   if (state.source === 'DSH' && state.state === 'approval') return isDshApprovalFresh(state.at, now);
@@ -1311,7 +1297,7 @@ function hasCompleteDshTurnStart(bytes) {
   for (let at = bytes.lastIndexOf(marker); at > 0; at = bytes.lastIndexOf(marker, at - 1)) {
     const start = bytes.lastIndexOf(10, at - 1);
     const end = bytes.indexOf(10, at);
-    if (start < 0 || end < 0) continue;
+    if (end < 0) continue;
     try {
       const event = JSON.parse(bytes.toString('utf8', start + 1, end));
       if (event.type === 'turn/start' && event.data) return true;
@@ -1332,7 +1318,7 @@ function decodeDshZstdJournal(bytes, fileOffset) {
     parts.push(part);
     // A suffix is authoritative only if it contains a complete start of the latest turn.
     const offset = fileOffset + start;
-    if (offset === 0 || hasCompleteDshTurnStart(part)) {
+    if (offset === 0 || hasCompleteDshTurnStart(part) || (parts.length > 1 && hasCompleteDshTurnStart(Buffer.concat([part,parts.at(-2).subarray(0,65536)])))) {
       return { decoded: parts.length === 1 ? part : Buffer.concat(parts.reverse()), zstdOffset: offset };
     }
     end = start;
@@ -1488,7 +1474,7 @@ class AgentMonitor {
   constructor(options = {}) {
     this.onChange = options.onChange || (() => {});
     this.timer = null;
-    this.lastStateKey = '';
+    this.lastStateKey = null;
     this.lastSource = null;
     this.lastQuotaAt = 0;
     this.quotaBusy = false;
@@ -1525,8 +1511,11 @@ class AgentMonitor {
     this.codexRolloutCandidates = [];
     this.lastCodexRolloutScan = 0;
 
-    const home = os.homedir();
-    const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const isolated = process.env.AGENTPET_TEST_ROOT;
+    this.isolated = isolated;
+    this.quotaGeneration = 0;
+    const home = isolated || os.homedir();
+    const appDir = isolated || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
     this.paths = {
       appDir,
       refreshFlag: path.join(appDir, 'refresh-quota.flag'),
@@ -1536,9 +1525,10 @@ class AgentMonitor {
       claudeQuotaFile: path.join(appDir, 'runtime-claude-quota.json'),
       antigravity: path.join(home, '.gemini', 'antigravity', 'brain'),
       antigravityDb: path.join(home, '.gemini', 'antigravity', 'conversations'),
-      codex: process.env.CODEX_HOME || path.join(home, '.codex'),
-      dshDirs: resolveDshDirs()
+      codex: (!isolated && process.env.CODEX_HOME) || path.join(home, '.codex'),
+      dshDirs: isolated ? [] : resolveDshDirs()
     };
+    this.autoDirs = this.paths.dshDirs;
 
     this.balanceBusy = false;
     this.pendingForceBalance = false;
@@ -1555,12 +1545,15 @@ class AgentMonitor {
     this.lastDshPortCheck = 0;
     this.activeHostSignature = null;
     this.claudeQuotaPoller = new ClaudeQuotaPoller({
+      configDir: isolated && path.join(home,'.claude'),
+      ...(isolated ? {fetchImpl:async()=>{throw new Error('Test network disabled');}} : {}),
       onChange: (payload) => {
         if (!this.stopped) this.onChange(payload);
       },
       logError: (msg) => writeErrorLog(msg)
     });
     this.claudeSessionMonitor = new ClaudeSessionMonitor({
+      projectsDir: isolated && path.join(home,'.claude','projects'),
       stallEnabled: this.stallEnabled,
       stallMs: this.stallMs
     });
@@ -1576,10 +1569,20 @@ class AgentMonitor {
         const key = [candidate, st.mtimeMs, st.ctimeMs, st.size, st.ino].join('|');
         if (key === this.configKey) return this.goodConfig;
         const config = JSON.parse(fs.readFileSync(candidate, 'utf8').replace(/^\uFEFF/, ''));
-        if (!config || typeof config !== 'object' || Array.isArray(config) ||
-            ['ClaudeQuotaEnabled', 'CodexQuotaEnabled', 'DeepSeekBalanceEnabled'].some(
-              name => name in config && typeof config[name] !== 'boolean')) {
-          throw new Error('Invalid configuration');
+        if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('Invalid configuration');
+        const names = Object.keys(config);
+        for (const key of names) {
+          if (!/^(Scale|BubbleScale|FontScale|SoundVolume|Left|Top)$/i.test(key) || config[key] == null) continue;
+          const v = Number(config[key]);
+          if (!Number.isFinite(v) || (/scale$/i.test(key) && (v < .1 || v > 4)) || (/^SoundVolume$/i.test(key) && (v < 0 || v > 1000))) throw new Error('Invalid numeric setting');
+        }
+        if (!names.length) throw new Error('Empty configuration');
+        for (const name of ['CodexQuotaEnabled','ClaudeQuotaEnabled','DeepSeekBalanceEnabled','DshPort','DshBaseUrl']) {
+          const actual = names.find(k => k.toLowerCase() === name.toLowerCase());
+          if (actual) config[name] = config[actual];
+        }
+        for (const name of ['CodexQuotaEnabled', 'ClaudeQuotaEnabled', 'DeepSeekBalanceEnabled']) {
+          if (name in config && typeof config[name] !== 'boolean') config[name] = false;
         }
         this.goodConfig = config;
         this.configKey = key;
@@ -1610,7 +1613,7 @@ class AgentMonitor {
       } catch {
         this.pendingFlagDeletes.set(file, id);
       }
-      return repeated ? null : st;
+      return repeated ? null : {mtimeMs:st.mtimeMs, id:/^[a-f0-9]{32}$/i.test(id) ? id : null};
     } catch {
       return null;
     }
@@ -1626,7 +1629,7 @@ class AgentMonitor {
     }
 
     // 1. Explicit environment variables (highest priority)
-    for (const envVar of ['DSH_HOME', 'DEEPSEEK_HARNESS_HOME', 'DSH_DIR']) {
+    if (!this.isolated) for (const envVar of ['DSH_HOME', 'DEEPSEEK_HARNESS_HOME', 'DSH_DIR']) {
       const envVal = process.env[envVar];
       if (envVal && typeof envVal === 'string') {
         const p = envVal.trim();
@@ -1639,11 +1642,11 @@ class AgentMonitor {
     }
 
     // 2. Standard user home and AppData locations
-    const home = os.homedir();
+    const home = this.isolated || os.homedir();
     const candidates = [
       path.join(home, '.dsh'),
-      process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'dsh') : null,
-      process.env.APPDATA ? path.join(process.env.APPDATA, 'dsh') : null
+      !this.isolated && process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'dsh') : null,
+      !this.isolated && process.env.APPDATA ? path.join(process.env.APPDATA, 'dsh') : null
     ].filter(Boolean);
 
     // 3. Mounted system drives
@@ -1736,6 +1739,7 @@ class AgentMonitor {
       }
     }
 
+    if (this.isolated) return null;
     if (getRemaining(1000) <= 0) return null;
 
     let dshPids = new Set();
@@ -1836,18 +1840,6 @@ class AgentMonitor {
       if (!isAlive) {
         writeErrorLog(`Parent process ${parentPid} no longer exists. Exiting monitor daemon.`);
         this.stop();
-        try {
-          const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-          const monPidPath = path.join(appDir, 'runtime', 'monitor.pid');
-          if (fs.existsSync(monPidPath)) {
-            const raw = fs.readFileSync(monPidPath, 'utf8');
-            try {
-              if (JSON.parse(raw).pid === process.pid) fs.unlinkSync(monPidPath);
-            } catch {
-              if (raw.trim() === String(process.pid)) fs.unlinkSync(monPidPath);
-            }
-          }
-        } catch {}
         process.exit(0);
       }
     }, 4000);
@@ -1856,12 +1848,10 @@ class AgentMonitor {
   start() {
     if (this.timer) return;
     this.stopped = false;
-    this.scan();
-    if (this.readPetConfig().CodexQuotaEnabled !== false) {
-      this.pollQuota(true);
-    }
+    this.scan(true);
+    this.checkQuotaTrigger(true);
     this.checkClaudeQuotaTrigger(true);
-    this.pollBalance(true);
+    this.checkBalanceTrigger(true);
     if (this.parentPid) {
       this.startParentWatchdog(this.parentPid);
     }
@@ -1876,6 +1866,8 @@ class AgentMonitor {
           if (this[key]) this[key] += shift;
         }
         this.claudeQuotaPoller.shiftClock(shift);
+        for (const item of pendingWrites.values()) item.nextAt += shift;
+        this.nextDiscovery = 0;
       }
       this.lastTickAt = now;
       flushPendingWrites(now);
@@ -1915,7 +1907,7 @@ class AgentMonitor {
     }
   }
 
-  checkBalanceTrigger() {
+  checkBalanceTrigger(initial = false) {
     const config = this.readPetConfig();
     const balanceEnabled = (config.DeepSeekBalanceEnabled !== false);
     const configSig = `${config.DeepSeekBalanceEnabled}:${config.DshPort || 0}:${config.DshBaseUrl || ''}`;
@@ -1923,7 +1915,7 @@ class AgentMonitor {
 
     // AP04: 每轮先消费手动刷新标记，再决定通知或查询，避免配置变化的早退分支留下标记
     const flag = this.consumeRefreshFlag(this.paths.refreshBalanceFlag);
-    const force = Boolean(flag);
+    const force = initial || Boolean(flag);
     const forceRequestAt = flag ? Math.min(now, Math.floor(flag.mtimeMs)) : 0;
 
     const configChanged = this.lastConfigSig !== undefined && this.lastConfigSig !== configSig;
@@ -1932,7 +1924,7 @@ class AgentMonitor {
       if (balanceEnabled) {
         // 重新启用或改端口：使旧在途请求失效并立即查询
         this.invalidateBalance('CONFIG_CHANGED');
-        this.pollBalance(true);
+        this.pollBalance(true,{requestId:flag?.id});
       } else {
         // 切换为禁用：使旧在途请求失效，只发布一次停用结果
         this.invalidateBalance('BALANCE_DISABLED', { emitLoading: false });
@@ -1958,7 +1950,7 @@ class AgentMonitor {
       : BALANCE_POLL_MS;
 
     if (force || (now - this.lastBalanceAt >= interval)) {
-      this.pollBalance(force, force ? { requestAt: forceRequestAt } : undefined);
+      this.pollBalance(force, force ? { requestId:flag?.id, requestAt: forceRequestAt } : undefined);
     }
   }
 
@@ -1984,7 +1976,7 @@ class AgentMonitor {
     });
   }
 
-  emitBalanceThrottleReceipt(errorCode, errorMessage, now = Date.now()) {
+  emitBalanceThrottleReceipt(errorCode, errorMessage, now = Date.now(),requestId = null) {
     const base = this.cachedBalanceData
       ? {
           ...this.cachedBalanceData,
@@ -2005,6 +1997,7 @@ class AgentMonitor {
         };
     this.onChange({
       ...base,
+      requestId,
       lastAttemptAt: now,
       errorCode,
       errorMessage
@@ -2018,6 +2011,7 @@ class AgentMonitor {
           ? Math.floor(options.requestAt)
           : Date.now();
         this.pendingForceBalance = true;
+        this.pendingBalanceId = options.requestId;
         this.pendingForceBalanceAt = this.pendingForceBalanceAt > 0
           ? Math.min(this.pendingForceBalanceAt, reqAt)
           : reqAt;
@@ -2025,6 +2019,7 @@ class AgentMonitor {
       return;
     }
     const now = Date.now();
+    const publish = data => this.onChange({...data, requestId:options.requestId || null});
     const config = this.readPetConfig();
 
     const balanceEnabled = (config.DeepSeekBalanceEnabled !== false);
@@ -2034,10 +2029,10 @@ class AgentMonitor {
     }
     this.balanceDisabledPublished = false;
 
-    if (this.lastBalanceFetchAttempt && (now - this.lastBalanceFetchAttempt < 10_000)) {
+    if (this.balanceRetryAfterUntil <= now && this.lastBalanceFetchAttempt && (now - this.lastBalanceFetchAttempt < 10_000)) {
       if (force) {
         const sec = Math.max(1, Math.ceil((10_000 - (now - this.lastBalanceFetchAttempt)) / 1000));
-        this.emitBalanceThrottleReceipt('COOLDOWN', `刷新过于频繁，请等待 ${sec} 秒后再试`, now);
+        this.emitBalanceThrottleReceipt('COOLDOWN', `刷新过于频繁，请等待 ${sec} 秒后再试`, now,options.requestId);
       }
       return;
     }
@@ -2045,7 +2040,7 @@ class AgentMonitor {
     if (this.balanceRetryAfterUntil > now) {
       if (force) {
         const sec = Math.max(1, Math.ceil((this.balanceRetryAfterUntil - now) / 1000));
-        this.emitBalanceThrottleReceipt('RATE_LIMITED', `请求频率超限，重试需等待 ${sec} 秒`, now);
+        this.emitBalanceThrottleReceipt('RATE_LIMITED', `请求频率超限，重试需等待 ${sec} 秒`, now,options.requestId);
       }
       return;
     }
@@ -2074,7 +2069,7 @@ class AgentMonitor {
       }
 
       const baseUrl = await this.findActiveDshBaseUrl(config, deadline);
-      if (this.balanceGeneration !== currentGen) return;
+      if (this.balanceGeneration !== currentGen || this.readPetConfig().DeepSeekBalanceEnabled === false) return;
 
       if (!baseUrl) {
         // 未发现运行中的 DSH：清空旧金额，不残留旧账户数据
@@ -2095,10 +2090,22 @@ class AgentMonitor {
           errorCode: 'DSH_NOT_RUNNING',
           errorMessage: 'DSH 未运行，请启动 DeepSeek Harness'
         };
-        this.onChange(data);
+        publish(data);
         return;
       }
 
+      const limited = resp => {
+        if (![429,503].includes(resp.status)) return false;
+        const header = resp.headers?.get('retry-after') || '';
+        const delay = /^\d+$/.test(header) ? Number(header)*1000 : Date.parse(header)-Date.now();
+        this.balanceRetryAfterUntil = Date.now() + (delay > 0 ? delay : 60000);
+        this.balanceBackoffIndex = Math.min(this.balanceBackoffIndex+1,BALANCE_BACKOFF_MS.length-1);
+        this.cachedBalanceData = null;
+        publish({type:'balance',provider:'unknown',providerFamily:'deepseek',credentialSource:'dsh',
+          status:'error',balances:[],isAvailable:false,hostCounter:null,observedAt:null,fetchedAt:Date.now(),
+          lastAttemptAt:now,errorCode:'RATE_LIMITED',errorMessage:'服务繁忙，请稍后重试',retryAfterUntil:this.balanceRetryAfterUntil});
+        return true;
+      };
       let manualRefreshFailed = false;
       if (force) {
         const postBudget = getRemainingBudget(3500, 400);
@@ -2109,21 +2116,22 @@ class AgentMonitor {
               redirect: 'error',
               signal: AbortSignal.timeout(postBudget)
             });
-            if (this.balanceGeneration !== currentGen) return;
+            if (this.balanceGeneration !== currentGen || this.readPetConfig().DeepSeekBalanceEnabled === false) return;
+            if (limited(postResp)) return;
             if (postResp.status !== 200) {
               manualRefreshFailed = true;
               writeErrorLog(`DSH /balance POST returned HTTP ${postResp.status}`);
             } else {
               const postJson = await postResp.json().catch(() => null);
-              if (this.balanceGeneration !== currentGen) return;
+              if (this.balanceGeneration !== currentGen || this.readPetConfig().DeepSeekBalanceEnabled === false) return;
               if (!postJson || postJson.ok !== true) {
                 manualRefreshFailed = true;
               }
             }
           } catch (postErr) {
-            if (this.balanceGeneration !== currentGen) return;
+            if (this.balanceGeneration !== currentGen || this.readPetConfig().DeepSeekBalanceEnabled === false) return;
             manualRefreshFailed = true;
-            writeErrorLog(`DSH /balance POST error: ${postErr.message}`);
+            writeErrorLog(`DSH /balance POST error: ${postErr?.name}`);
           }
         } else {
           manualRefreshFailed = true;
@@ -2142,43 +2150,16 @@ class AgentMonitor {
         signal: AbortSignal.timeout(getBudget)
       });
 
-      if (this.balanceGeneration !== currentGen) return;
+      if (this.balanceGeneration !== currentGen || this.readPetConfig().DeepSeekBalanceEnabled === false) return;
 
-      if (stateResp.status === 429) {
-        let retrySec = 60;
-        const raHeader = stateResp.headers.get('retry-after');
-        if (raHeader) {
-          const parsedRa = parseInt(raHeader, 10);
-          if (Number.isFinite(parsedRa) && parsedRa > 0) retrySec = parsedRa;
-        }
-        this.balanceRetryAfterUntil = Date.now() + (retrySec * 1000);
-        this.balanceBackoffIndex = Math.min((this.balanceBackoffIndex >= 0 ? this.balanceBackoffIndex + 1 : 0), BALANCE_BACKOFF_MS.length - 1);
-        this.cachedBalanceData = null;
-        const data = {
-          type: 'balance',
-          provider: 'unknown',
-          providerFamily: 'deepseek',
-          credentialSource: 'dsh',
-          isAvailable: false,
-          status: 'error',
-          balances: [],
-          hostCounter: null,
-          fetchedAt: Date.now(),
-          observedAt: null,
-          lastAttemptAt: Date.now(),
-          errorCode: 'RATE_LIMITED',
-          errorMessage: `请求频率超限，重试需等待 ${retrySec} 秒`
-        };
-        this.onChange(data);
-        return;
-      }
+      if (limited(stateResp)) return;
 
       if (stateResp.status !== 200) {
         throw new Error(`DSH_HTTP_${stateResp.status}: DSH 状态接口返回 ${stateResp.status}`);
       }
 
       const stateJson = await stateResp.json();
-      if (this.balanceGeneration !== currentGen) return;
+      if (this.balanceGeneration !== currentGen || this.readPetConfig().DeepSeekBalanceEnabled === false) return;
 
       const balanceSection = stateJson?.sections?.balance;
       if (!balanceSection || typeof balanceSection !== 'object') {
@@ -2193,6 +2174,7 @@ class AgentMonitor {
       if (!result || typeof result !== 'object') {
         throw new Error('DSH_DATA_MISSING: sections.balance 中未包含 data 结果对象');
       }
+      const provider = typeof result.provider === 'string' ? result.provider.trim() : '';
 
       // Handle ok === false (BalanceUnavailable / credential-missing / unsupported)
       if (result.ok === false) {
@@ -2210,7 +2192,7 @@ class AgentMonitor {
         this.cachedBalanceData = null;
         const data = {
           type: 'balance',
-          provider: result.provider || 'deepseek',
+          provider: provider || 'deepseek',
           credentialSource: 'dsh',
           status: 'error',
           isAvailable: false,
@@ -2223,7 +2205,7 @@ class AgentMonitor {
           errorCode,
           errorMessage
         };
-        this.onChange(data);
+        publish(data);
         return;
       }
 
@@ -2237,7 +2219,7 @@ class AgentMonitor {
         this.cachedBalanceData = null;
         const data = {
           type: 'balance',
-          provider: result.provider || 'deepseek',
+          provider: provider || 'deepseek',
           credentialSource: 'dsh',
           status: 'error',
           isAvailable: false,
@@ -2250,7 +2232,7 @@ class AgentMonitor {
           errorCode: 'DSH_UNSUPPORTED_SHAPE',
           errorMessage: `当前余额形态 (${result.shape || '未知'}) 不支持展示人民币`
         };
-        this.onChange(data);
+        publish(data);
         return;
       }
 
@@ -2268,7 +2250,7 @@ class AgentMonitor {
         this.cachedBalanceData = null;
         const data = {
           type: 'balance',
-          provider: result.provider || 'deepseek',
+          provider: provider || 'deepseek',
           credentialSource: 'dsh',
           status: 'error',
           isAvailable: false,
@@ -2281,7 +2263,7 @@ class AgentMonitor {
           errorCode: 'DSH_FORMAT_ERROR',
           errorMessage: 'DSH 响应格式异常：缺失 wallets 钱包列表'
         };
-        this.onChange(data);
+        publish(data);
         return;
       }
 
@@ -2316,7 +2298,7 @@ class AgentMonitor {
         this.cachedBalanceData = null;
         const data = {
           type: 'balance',
-          provider: result.provider || 'deepseek',
+          provider: provider || 'deepseek',
           credentialSource: 'dsh',
           status: 'error',
           isAvailable: false,
@@ -2329,7 +2311,7 @@ class AgentMonitor {
           errorCode: 'DSH_FORMAT_ERROR',
           errorMessage: cnyFormatError
         };
-        this.onChange(data);
+        publish(data);
         return;
       }
 
@@ -2337,11 +2319,11 @@ class AgentMonitor {
       // 严正准则：不得将 balance.counter 当作账户标识，普通刷新改变 counter 不得误报账户切换
       const accountOpaqueId = result.accountContext || result.accountId || result.credentialGeneration || null;
       const hostSig = accountOpaqueId
-        ? `${baseUrl}:${result.provider || ''}:${accountOpaqueId}`
-        : `${baseUrl}:${result.provider || ''}`;
+        ? `${baseUrl}:${provider || ''}:${accountOpaqueId}`
+        : `${baseUrl}:${provider || ''}`;
 
       if (this.activeHostSignature !== null && this.activeHostSignature !== hostSig) {
-        writeErrorLog(`DSH host context changed: ${this.activeHostSignature} -> ${hostSig}`);
+        writeErrorLog('DSH host context changed');
         this.cachedBalanceData = null;
         this.balanceBackoffIndex = -1;
       }
@@ -2354,7 +2336,7 @@ class AgentMonitor {
         this.cachedBalanceData = null;
         const data = {
           type: 'balance',
-          provider: result.provider || 'deepseek',
+          provider: provider || 'deepseek',
           credentialSource: 'dsh',
           status: 'error',
           isAvailable: false,
@@ -2367,7 +2349,7 @@ class AgentMonitor {
           errorCode: 'REFRESH_FAILED',
           errorMessage: '宿主刷新接口请求失败，已清空无法确认归属的历史金额（点击 ↻ 重试）'
         };
-        this.onChange(data);
+        publish(data);
         return;
       }
 
@@ -2375,7 +2357,7 @@ class AgentMonitor {
 
       const data = {
         type: 'balance',
-        provider: result.provider || 'deepseek',
+        provider: provider || 'deepseek',
         credentialSource: 'dsh',
         status: 'ok',
         isAvailable,
@@ -2389,11 +2371,11 @@ class AgentMonitor {
         errorMessage: null
       };
       this.cachedBalanceData = data;
-      this.onChange(data);
+      publish(data);
 
     } catch (err) {
-      if (this.balanceGeneration !== currentGen) return;
-      writeErrorLog(`DSH balance query error: ${err.message}`);
+      if (this.balanceGeneration !== currentGen || this.readPetConfig().DeepSeekBalanceEnabled === false) return;
+      writeErrorLog(`DSH balance query error: ${err?.name}`);
       this.balanceBackoffIndex = Math.min((this.balanceBackoffIndex >= 0 ? this.balanceBackoffIndex + 1 : 0), BALANCE_BACKOFF_MS.length - 1);
 
       // P1-1: 保守降级：查询失败时清空无法确认归属的旧金额，避免换账户后展示旧账户缓存或触发旧账户报警
@@ -2416,7 +2398,7 @@ class AgentMonitor {
         errorCode: isTimeout ? 'TIMEOUT' : 'DSH_FETCH_ERROR',
         errorMessage: isTimeout ? '查询 DSH 余额超时（已达全链路10秒上限）' : (err.message.startsWith('DSH_') ? err.message : '连接 DSH 宿主失败')
       };
-      this.onChange(data);
+      publish(data);
     } finally {
       if (this.balanceGeneration === currentGen) {
         this.balanceBusy = false;
@@ -2424,20 +2406,26 @@ class AgentMonitor {
           const queuedAt = this.pendingForceBalanceAt > 0 ? this.pendingForceBalanceAt : Date.now();
           this.pendingForceBalance = false;
           this.pendingForceBalanceAt = 0;
-          void this.pollBalance(true, { queuedAt }).catch(() => {});
+          void this.pollBalance(true, { queuedAt,requestId:this.pendingBalanceId }).catch(() => {});
         }
       }
     }
   }
 
-  checkQuotaTrigger() {
+  checkQuotaTrigger(initial = false) {
     const now = Date.now();
     const codexEnabled = (this.readPetConfig().CodexQuotaEnabled !== false);
     const enabledChanged = this.lastCodexQuotaEnabled !== undefined && this.lastCodexQuotaEnabled !== codexEnabled;
     this.lastCodexQuotaEnabled = codexEnabled;
 
     let force = Boolean(this.consumeRefreshFlag(this.paths.refreshFlag));
+    if (enabledChanged) {
+      this.quotaGeneration++;
+      this.currentQuota = null;
+      this.forceQuota = false;
+    }
     if (!codexEnabled) return;
+    if (initial) force = true;
     if (enabledChanged) force = true;
 
     if (force || now - this.lastQuotaAt >= QUOTA_POLL_MS) {
@@ -2446,24 +2434,56 @@ class AgentMonitor {
   }
 
   async pollQuota(force = false) {
-    if (this.quotaBusy) return;
+    if (this.stopped || this.readPetConfig().CodexQuotaEnabled === false) return;
+    if (this.quotaBusy) { if (force) this.forceQuota = true; return; }
+    const generation = this.quotaGeneration;
+    const identity = () => {
+      try {
+        const s = fs.statSync(path.join(this.paths.codex,'auth.json'));
+        return [s.ino,s.ctimeMs,s.mtimeMs,s.size].join('|');
+      } catch { return null; }
+    };
+    const account = identity();
+    if (this.currentQuota && this.currentQuota.account !== account) {
+      this.currentQuota = null;
+      this.onChange({type:'quota',ok:false,windows:[],observedAt:Date.now()});
+    }
     this.quotaBusy = true;
     this.lastQuotaAt = Date.now();
     try {
-      const cli = resolveCodexCli();
-      const live = await queryCodexRateLimits(cli);
+      const candidates = this.isolated ? [] : resolveCodexCli();
+      const deadline = Date.now() + 12000;
+      let live = candidates.length ? null : await queryCodexRateLimits(null);
+      for (const [idx, cli] of candidates.entries()) {
+        const budget = deadline - Date.now();
+        if (budget < 500 || this.stopped || generation !== this.quotaGeneration || this.readPetConfig().CodexQuotaEnabled === false) break;
+        live = await queryCodexRateLimits(cli, idx + 1 < candidates.length ? Math.min(5000,budget) : budget);
+        if (live?.ok || account !== identity()) break;
+      }
+      if (this.stopped || generation !== this.quotaGeneration || this.readPetConfig().CodexQuotaEnabled === false) return;
+      if (account !== identity()) { this.forceQuota = true; return; }
       if (live && live.ok) {
         this.lastLiveQuotaAt = live.observedAt;
+        this.currentQuota = {account,live};
         this.onChange({ type: 'quota', ...live });
         return;
       }
-      this.emitFallbackQuota();
+      const saved = this.currentQuota;
+      if (account && saved?.account === account && Date.now() - saved.live.observedAt < 600000) {
+        this.onChange({type:'quota', ...saved.live, source:'offline'});
+      } else {
+        this.currentQuota = null;
+        this.onChange({type:'quota', ok:false, windows:[], observedAt:Date.now()});
+      }
     } finally {
       this.quotaBusy = false;
+      if (this.forceQuota) { this.forceQuota = false; void this.pollQuota(true); }
     }
   }
 
   emitFallbackQuota() {
+    // Historical rollouts have no verified account identity. Only isolated fixtures may inspect them.
+    if (!this.isolated) return;
     // Fallback to recent official Codex rollout token_count logs (multi-session + codex bucket + event-time TTL)
     try {
       const now = Date.now();
@@ -2490,8 +2510,9 @@ class AgentMonitor {
 
       let best = null;
       for (const candidate of rollouts) {
-        if (best && Number.isFinite(candidate.mtime) && candidate.mtime < best.observedAt) break;
+
         const lines = this.readTailLines(candidate.file, 65536);
+        if (!lines) continue;
         for (let i = lines.length - 1; i >= 0; i--) {
           try {
             const e = JSON.parse(lines[i]);
@@ -2530,18 +2551,28 @@ class AgentMonitor {
     try {
       fd = fs.openSync(filePath, 'r');
       const st = fs.fstatSync(fd);
-      const readLen = Math.min(st.size, maxBytes);
+      const readLen = Math.min(st.size, maxBytes + 1, 2097152);
       const offset = Math.max(0, st.size - readLen);
       const buf = Buffer.alloc(readLen);
-      fs.readSync(fd, buf, 0, readLen, offset);
+      if (fs.readSync(fd, buf, 0, readLen, offset) !== readLen) return null;
       let text = buf.toString('utf8', 0, readLen);
       if (offset > 0) {
         const firstNl = text.indexOf('\n');
-        if (firstNl >= 0) text = text.slice(firstNl + 1);
+        text = firstNl < 0 ? '' : text.slice(firstNl + 1);
+        // Progress rows alone cannot establish the current state.
+        if (maxBytes < 2097152 && !text.split('\n').some(line => {
+          if (!line.trim()) return false;
+          try {
+            const e = JSON.parse(line);
+            if (e.type === 'event_msg') return /^(task_started|turn_started|task_complete|turn_complete|turn_aborted|item_completed|item_started)$/.test(e.payload?.type);
+            if (e.type === 'response_item') return /^(message|reasoning|function_call|function_call_output)$/.test(e.payload?.type);
+            return /^(PLANNER_RESPONSE|USER_INPUT|SYSTEM_MESSAGE|ERROR_MESSAGE)$/.test(e.type);
+          } catch { return false; }
+        })) return this.readTailLines(filePath, 2097152);
       }
       return text.trim().split(/\r?\n/).filter(Boolean);
     } catch {
-      return [];
+      return null;
     } finally {
       if (fd !== null) {
         try { fs.closeSync(fd); } catch {}
@@ -2549,30 +2580,36 @@ class AgentMonitor {
     }
   }
 
-  scan() {
+  scan(initial = false) {
     const now = Date.now();
     let best = null;
 
+    const pick = (obj, keys) => Object.fromEntries(keys.split(' ').filter(k => Object.hasOwn(obj,k) && (obj[k] == null || ['string','boolean','number'].includes(typeof obj[k]))).map(k=>[k,typeof obj[k] === 'string' ? redactDetailSecrets(obj[k]) : obj[k]]));
+    const snapshot = a => ({
+      ...pick(a,'source rawId sessionId state task sessionKey turnId turnStartedAtMs at startedAt sessionCount questionId stepIdx inFlight toolFailed openTurn kind questionStepIdx'),
+      taskDetail: finalizeTaskDetail(a.taskDetail),
+      ...(a.completion ? {completion:pick(a.completion,'source rawId sessionKey turnId eventId kind outcome strictTurnEnd eligibleForAntigravityFinalReply eventAt completedAtMs turnStartedAtMs')} : {})
+    });
     const normalizeAgent = (a) => {
       if (!a || !isStateFresh(a, now)) return null;
-      const rawId = a.rawId || a.sessionId || null;
+      const rawId = redactDetailSecrets(a.rawId || a.sessionId) || null;
       const taskDetail = finalizeTaskDetail(a.taskDetail ?? null);
-      const src = a.source || '';
+      const src = redactDetailSecrets(a.source) || '';
       const normSessions = Array.isArray(a.sessions)
         ? a.sessions.map(s => {
-            const sRaw = s.rawId || s.sessionId || rawId || 'default';
-            const sSrc = s.source || src;
+            const sRaw = redactDetailSecrets(s.rawId || s.sessionId) || rawId || 'default';
+            const sSrc = redactDetailSecrets(s.source || src);
             const withComp = finalizeSessionCompletion(s, sSrc, sRaw);
             return {
-              ...withComp,
+              ...snapshot(withComp),
               source: sSrc,
-              rawId: sRaw,
-              sessionKey: withComp.sessionKey || `${sSrc}|${sRaw}`
+              rawId: redactDetailSecrets(sRaw),
+              sessionKey: redactDetailSecrets(withComp.sessionKey) || `${sSrc}|${sRaw}`
             };
           })
         : null;
       const finalized = finalizeSessionCompletion({
-        ...a,
+        ...snapshot(a),
         ...(rawId ? { rawId } : {}),
         ...(normSessions ? { sessions: normSessions } : {}),
         taskDetail
@@ -2582,19 +2619,20 @@ class AgentMonitor {
 
     // 1. Check Google Antigravity
     const ag = normalizeAgent(this.checkAntigravity(now));
-    if (ag) best = this.selectBest(best, ag, now);
+
 
     // 2. Check DeepSeek Harness (DSH)
     const dsh = normalizeAgent(this.checkDsh(now));
-    if (dsh) best = this.selectBest(best, dsh, now);
+
 
     // 3. Check Codex
     const codex = normalizeAgent(this.checkCodex(now));
-    if (codex) best = this.selectBest(best, codex, now);
+
 
     // 4. Check Claude Code
     const claude = normalizeAgent(this.checkClaudeCode(now));
-    if (claude) best = this.selectBest(best, claude, now);
+
+    best = this.selectGroup([ag,dsh,codex,claude],now);
 
     const allAgents = {
       antigravity: ag,
@@ -2623,7 +2661,7 @@ class AgentMonitor {
           source: sSource,
           rawId: sRawId,
           sessionKey,
-          state: s.state,
+          state: s.openTurn ? 'working' : s.state,
           at: s.at || agItem.at || now,
           ...(s.turnId ? { turnId: s.turnId } : {}),
           ...(s.turnStartedAtMs > 0 ? { turnStartedAtMs: s.turnStartedAtMs } : {}),
@@ -2643,6 +2681,7 @@ class AgentMonitor {
       s.state || '',
       s.turnId || '',
       s.completion?.eventId || '',
+      s.questionId, s.completion?.eventAt,
       s.completion?.outcome || '',
       Boolean(s.completion?.strictTurnEnd),
       Boolean(s.completion?.eligibleForAntigravityFinalReply)
@@ -2657,6 +2696,7 @@ class AgentMonitor {
       a.taskDetail ?? null,
       a.sessionCount || 0,
       a.completion?.eventId || '',
+      a.questionId, a.completion?.eventAt,
       a.completion?.outcome || '',
       Boolean(a.completion?.strictTurnEnd),
       Array.isArray(a.sessions) ? a.sessions.map(sessionDigest) : []
@@ -2693,7 +2733,7 @@ class AgentMonitor {
     const charChanged = !!best && (this.lastCharKey !== undefined && this.lastCharKey !== charKey);
 
     // Heartbeat every 10s while active (safe with 35s watchdog, reduces disk writes by 60%)
-    const shouldHeartbeat = best && (nowMs - (this._lastHeartbeat || 0) >= 10000);
+    const shouldHeartbeat = best && (nowMs < this._lastHeartbeat || nowMs - (this._lastHeartbeat || 0) >= 10000);
 
     if (key !== this.lastStateKey || shouldHeartbeat || charChanged) {
       const isNewKey = key !== this.lastStateKey;
@@ -2707,7 +2747,7 @@ class AgentMonitor {
       this.onChange({
         type: 'work_status',
         source: best?.source || null,
-        rawId: best?.rawId || best?.sessionId || null,
+        rawId: redactDetailSecrets(best?.rawId || best?.sessionId) || null,
         state: best?.state || null,
         ...(best?.questionId ? { questionId: best.questionId } : {}),
         stateText: stateText,
@@ -2720,14 +2760,24 @@ class AgentMonitor {
         completion: best?.completion || null,
         sessionSnapshots
       });
-      if (isNewKey && ((best?.source === 'Codex' && best?.state === 'success') || (prevSource === 'Codex' && !best))) {
-        this.pollQuota(false);
+      const completed = codex?.state === 'success' && codex.completion?.outcome !== 'step_only' && (codex.completion?.eventId || codex.rawId);
+      if ((completed && this.lastQuotaCompletion !== completed) || (isNewKey && prevSource === 'Codex' && !best && !this.lastQuotaCompletion)) {
+        this.lastQuotaCompletion = completed;
+        if (!initial) this.pollQuota(false);
       }
     }
   }
 
   checkClaudeCode(now = Date.now()) {
     return this.claudeSessionMonitor ? this.claudeSessionMonitor.check(now) : null;
+  }
+
+  selectGroup(items, now) {
+    const rank = s => ['waiting','approval'].includes(s.state) ? 2 : ['working','thinking','stalled'].includes(s.state) ? 1 : 0;
+    const sorted = items.filter(Boolean).sort((a,b)=>rank(b)-rank(a) || b.at-a.at || String(a.rawId || a.source).localeCompare(String(b.rawId || b.source)));
+    if (!sorted.length) return null;
+    const top = sorted[0];
+    return sorted.filter(s=>rank(s) === rank(top) && top.at-s.at <= 3000).reduce((a,b)=>this.selectBest(a,b,now),top);
   }
 
   selectBest(current, candidate, now) {
@@ -2774,6 +2824,9 @@ class AgentMonitor {
       const tIdx = Number.isFinite(t?.stepIdx) ? t.stepIdx : -1;
       const tIsWait = Boolean(t && (t.state === 'waiting' || t.state === 'approval'));
       const dIsWait = Boolean(d && (d.state === 'waiting' || d.state === 'approval'));
+      if (isSame && t?.state === 'error' && tIdx >= 0 && dIdx > tIdx) return d;
+      if (isSame && t?.inFlight && !tIsWait && !d.inFlight && (dIdx > (t.toolStepIdx ?? tIdx+1) || (d.toolSettled && dIdx >= (t.toolStepIdx ?? tIdx+1)))) return d;
+      if (isSame && t?.state === 'error' && t.at > d.at) return t;
       if (isSame && t?.toolFailed && tIdx >= 0 && tIdx >= dIdx) return t;
       if (tIsWait) {
         if (dIsWait && !isSame) return this.selectBest(t, d, now);
@@ -2815,14 +2868,15 @@ class AgentMonitor {
     const questionTimes = new Map();
     const dbDir = this.paths.antigravityDb || path.join(os.homedir(), '.gemini', 'antigravity', 'conversations');
 
+    const winners = [];
     for (const k of mergedKeys) {
       const dSess = dbByConv.get(k) || null;
       let tSess = txByConv.get(k) || null;
-      if (!dSess && tSess?.state === 'waiting') {
+      if (!dSess && (tSess?.state === 'waiting' || tSess?.inFlight)) {
         const failedDb = this.antigravityDbCache.get(path.join(dbDir, k + '.db'))?.state;
-        const waitingStep = tSess.questionStepIdx ?? (tSess.stepIdx + 1);
+        const waitingStep = tSess.toolStepIdx ?? tSess.questionStepIdx ?? (tSess.stepIdx + 1);
         // A failed DB step still closes its question after the failure is too old to display.
-        if (failedDb?.toolFailed && failedDb.stepIdx === waitingStep) continue;
+        if (failedDb && waitingStep > 0 && (failedDb.stepIdx > waitingStep || (failedDb.stepIdx === waitingStep && !['waiting','approval'].includes(failedDb.state) && (failedDb.isQuestionStep || failedDb.toolFailed || !failedDb.inFlight)))) continue;
       }
       if (tSess && dSess && tSess.completion?.eligibleForAntigravityFinalReply) {
         const dIdx = Number.isFinite(dSess.stepIdx) ? dSess.stepIdx : -1;
@@ -2843,18 +2897,22 @@ class AgentMonitor {
           };
         }
       }
-      const winner = pickAgWinner(dSess, tSess, Boolean(dSess && tSess));
+      let winner = pickAgWinner(dSess, tSess, Boolean(dSess && tSess));
+      if (winner === dSess && dSess?.state === 'waiting' && tSess?.state === 'waiting' &&
+          dSess.stepIdx === tSess.questionStepIdx && tSess.taskDetail) {
+        winner = { ...dSess, taskDetail: tSess.taskDetail };
+      }
       if (winner) {
-        primary = this.selectBest(primary, winner, now);
+        winners.push(winner);
         const questionStep = winner.questionStepIdx ?? winner.stepIdx;
         if (winner.state === 'waiting' && Number.isSafeInteger(questionStep) && questionStep >= 0) {
           const questionId = k + ':' + questionStep;
           // The same question can refresh or switch sources without becoming a new question.
           const questionAt = this.antigravityQuestionTimes.get(questionId) ?? winner.at;
           questionTimes.set(questionId, questionAt);
-          if (questionAt > latestQuestionAt) {
+          if (questionAt > latestQuestionAt || (questionAt === latestQuestionAt && questionId < latestQuestion?.questionId)) {
             latestQuestionAt = questionAt;
-            latestQuestion = { ...winner, questionId };
+            latestQuestion = { ...winner, questionId, at: questionAt };
           }
         }
         // Carry validated transcript final-reply completion metadata even when same-conversation DB step_15 is selected as display winner
@@ -2862,7 +2920,7 @@ class AgentMonitor {
         if (dSess && tSess && winner === dSess && tSess.completion?.eligibleForAntigravityFinalReply) {
           mergedCompletion = tSess.completion;
         }
-        const sessRaw = winner.rawId || k;
+        const sessRaw = k;
         mergedSessions.push(finalizeSessionCompletion({
           sessionId: truncate(winner.task || winner.sessionId, 36) || winner.sessionId || sessRaw,
           rawId: sessRaw,
@@ -2870,6 +2928,8 @@ class AgentMonitor {
           source: 'Antigravity',
           state: winner.state,
           task: winner.task,
+          taskDetail: winner.taskDetail,
+          ...(winner.state === 'waiting' && questionStep >= 0 ? {questionId: k + ':' + questionStep} : {}),
           at: winner.at,
           ...(mergedCompletion ? { completion: mergedCompletion } : {})
         }, 'Antigravity', sessRaw));
@@ -2877,13 +2937,13 @@ class AgentMonitor {
     }
 
     this.antigravityQuestionTimes = questionTimes;
-    const finalPrimary = latestQuestion || primary;
+    const finalPrimary = latestQuestion || this.selectGroup([...winners,primary],now);
     if (!finalPrimary) return null;
 
     const pKey = normAgId(finalPrimary.rawId || finalPrimary.sessionId);
     const primaryMerged = mergedSessions.find(s => normAgId(s.rawId) === pKey);
     return {
-      ...finalPrimary,
+      ...finalPrimary, rawId:pKey,
       ...(primaryMerged?.completion ? { completion: primaryMerged.completion } : (finalPrimary.completion ? { completion: finalPrimary.completion } : {})),
       ...(mergedSessions.length > 0 ? { sessions: mergedSessions, sessionCount: mergedSessions.length } : {})
     };
@@ -2900,11 +2960,11 @@ class AgentMonitor {
         for (const f of fs.readdirSync(convDir).filter(f => f.endsWith('.db'))) {
           const dbPath = path.join(convDir, f);
           const walPath = dbPath + '-wal';
-          let mtime = 0;
-          try { mtime = fs.statSync(walPath).mtimeMs; } catch { try { mtime = fs.statSync(dbPath).mtimeMs; } catch {} }
-          if (mtime) candidates.push({ file: dbPath, mtime });
+          let st;
+          try { st = fs.statSync(walPath); } catch { try { st = fs.statSync(dbPath); } catch {} }
+          if (st) candidates.push({ file: dbPath, mtime:st.mtimeMs, stamp:[st.ino,st.ctimeMs,st.size].join('|') });
         }
-      } catch { return null; }
+      } catch { candidates = this.antigravityDbCandidates || []; }
       this.antigravityDbCandidates = candidates;
       this.lastAgDbScan = now;
     }
@@ -2918,24 +2978,27 @@ class AgentMonitor {
         : (isHeldState(cachedState) ? WAITING_MAX_AGE_MS : ACTIVE_MAX_AGE_MS);
       if (now - candidate.mtime >= ageLimit) continue;
       let rawState = cachedState;
-      if (!cached || cached.mtime !== candidate.mtime) {
+      if (!cached || cached.stamp !== candidate.stamp || cached.mtime !== candidate.mtime) {
         rawState = this.checkAntigravityDbSingle(now, candidate.file, candidate.mtime);
-        this.antigravityDbCache.set(candidate.file, { mtime: candidate.mtime, state: rawState });
+        if (rawState === undefined) rawState = cachedState;
+        else
+        this.antigravityDbCache.set(candidate.file, { stamp:candidate.stamp, mtime: candidate.mtime, state: rawState });
       }
       const state = refreshDynamicState(rawState, now, this.stallEnabled, this.stallMs);
       if (state && isStateFresh(state, now)) {
         const rawId = path.basename(candidate.file);
         const transcript = path.join(this.paths.antigravity, path.basename(rawId, '.db'), '.system_generated', 'logs', 'transcript.jsonl');
         const observed = this.antigravityTranscriptCache.get(transcript);
+        if (state.stepIdx >= 0 && state.stepIdx <= observed?.failedStep) continue;
         if (state.state === 'waiting' && state.stepIdx <= observed?.settledThrough) continue;
         if (state.state === 'result' && observed?.state?.toolFailed && observed.state.stepIdx === state.stepIdx) continue;
         sessions.push(finalizeSessionCompletion({ ...state, sessionId: rawId, rawId }, 'Antigravity', rawId));
       }
     }
-    if (this.antigravityDbCache.size > 64) this.antigravityDbCache.clear();
+    while (this.antigravityDbCache.size > 4096) this.antigravityDbCache.delete(this.antigravityDbCache.keys().next().value);
     if (!sessions.length) return null;
     let best = null;
-    for (const session of sessions) best = this.selectBest(best, session, now);
+    best = this.selectGroup(sessions,now);
     if (!best) return null;
     best.rawId = best.rawId || best.sessionId;
     best = finalizeSessionCompletion(best, 'Antigravity', best.rawId);
@@ -2946,8 +3009,10 @@ class AgentMonitor {
       source: 'Antigravity',
       state: s.state,
       task: s.task,
+        taskDetail: s.taskDetail,
       at: s.at,
       ...(s.inFlight ? { inFlight: true } : {}),
+      ...(s.toolSettled ? {toolSettled:true} : {}),
       ...(s.isQuestionStep ? { isQuestionStep: true } : {}),
       ...(s.toolFailed ? { toolFailed: true } : {}),
       ...(Number.isFinite(s.stepIdx) ? { stepIdx: s.stepIdx } : {}),
@@ -3025,7 +3090,7 @@ class AgentMonitor {
             nextState: { state: 'thinking', task: nextTask, taskDetail: p.toolSummary ? stepDetail : null },
             at: latestMtime,
             stepIdx: row.idx,
-            inFlight: false,
+            inFlight: false, toolSettled: true,
             ...(p.isQuestion ? { isQuestionStep: true } : {}),
             completion: makeCompletion({
               source: 'Antigravity',
@@ -3038,7 +3103,7 @@ class AgentMonitor {
             })
           };
         }
-        return { source: 'Antigravity', rawId, state: 'thinking', task: nextTask, taskDetail: p.toolSummary ? stepDetail : null, at: latestMtime, stepIdx: row.idx, inFlight: false, ...(p.isQuestion ? { isQuestionStep: true } : {}) };
+        return { source: 'Antigravity', rawId, state: 'thinking', task: nextTask, taskDetail: p.toolSummary ? stepDetail : null, at: latestMtime, stepIdx: row.idx, inFlight: false, toolSettled: true, ...(p.isQuestion ? { isQuestionStep: true } : {}) };
       }
       if (row.step_type === 15) {
         if (inFlight) return { source: 'Antigravity', rawId, state: 'thinking', task: '正在深度思考与规划…', baseTask: '正在深度思考与规划…', taskDetail: null, at: latestMtime, startedAt: latestMtime, stepIdx: row.idx, inFlight: true };
@@ -3063,13 +3128,14 @@ class AgentMonitor {
             })
           };
         }
-        return null;
+        return {source:'Antigravity',rawId,state:'idle',stepIdx:row.idx,at:0};
       }
 
+      if (terminal.has(Number(row.status))) return {source:'Antigravity',rawId,state:'idle',stepIdx:row.idx,at:0};
       return null;
     } catch (err) {
       if (!this.isProbe) this.logDbIssue(latestDb, err);
-      return null;
+      return undefined;
     } finally {
       if (db) { try { db.close(); } catch {} }
     }
@@ -3079,7 +3145,7 @@ class AgentMonitor {
     const now = Date.now();
     if (!this._lastDbLogAt || now - this._lastDbLogAt >= 60000) {
       this._lastDbLogAt = now;
-      writeErrorLog(`Antigravity DB read failed: ${path.basename(dbPath)} - ${err?.message || err}`);
+      writeErrorLog(`Antigravity DB read failed: ${path.basename(dbPath)} - ${err?.name}`);
     }
   }
 
@@ -3093,10 +3159,10 @@ class AgentMonitor {
           const tf = path.join(this.paths.antigravity, conv, '.system_generated', 'logs', 'transcript.jsonl');
           try {
             const st = fs.statSync(tf);
-            candidates.push({ file: tf, mtime: st.mtimeMs });
-          } catch {}
+            candidates.push({ file: tf, mtime: st.mtimeMs, stamp:[st.ino,st.ctimeMs,st.size].join("|") });
+          } catch (err) { const prior = this.antigravityTranscriptCache.get(tf); if (prior && err.code !== 'ENOENT') candidates.push({file:tf,mtime:prior.mtime,stamp:prior.stamp}); }
         }
-      } catch { return null; }
+      } catch { candidates = this.antigravityTranscriptCandidates || []; }
       this.antigravityTranscriptCandidates = candidates;
       this.lastAgTranscriptScan = now;
     }
@@ -3110,11 +3176,13 @@ class AgentMonitor {
         : (isHeldState(cachedState) ? WAITING_MAX_AGE_MS : ACTIVE_MAX_AGE_MS);
       if (now - candidate.mtime >= ageLimit) continue;
       let rawState = cachedState;
-      if (!cached || cached.mtime !== candidate.mtime) {
+      if (!cached || cached.stamp !== candidate.stamp || cached.mtime !== candidate.mtime) {
         rawState = this.checkAntigravityTranscriptSingle(now, candidate.file, candidate.mtime);
         const parsed = this.cachedAg;
         const settledThrough = parsed.file === candidate.file && parsed.mtime === candidate.mtime ? parsed.settledThrough : undefined;
-        this.antigravityTranscriptCache.set(candidate.file, { mtime: candidate.mtime, state: rawState, settledThrough });
+        if (rawState === undefined) rawState = cachedState;
+        else
+        this.antigravityTranscriptCache.set(candidate.file, { stamp:candidate.stamp, mtime: candidate.mtime, state: rawState, settledThrough, failedStep: parsed.file === candidate.file ? parsed.failedStep : undefined });
       }
       const state = refreshDynamicState(rawState, now, this.stallEnabled, this.stallMs);
       if (state && isStateFresh(state, now)) {
@@ -3126,10 +3194,10 @@ class AgentMonitor {
         }, 'Antigravity', convId));
       }
     }
-    if (this.antigravityTranscriptCache.size > 128) this.antigravityTranscriptCache.clear();
+    while (this.antigravityTranscriptCache.size > 4096) this.antigravityTranscriptCache.delete(this.antigravityTranscriptCache.keys().next().value);
     if (!sessions.length) return null;
     let best = null;
-    for (const session of sessions) best = this.selectBest(best, session, now);
+    best = this.selectGroup(sessions,now);
     if (!best) return null;
     best.rawId = best.rawId || best.sessionId;
     best = finalizeSessionCompletion(best, 'Antigravity', best.rawId);
@@ -3140,12 +3208,14 @@ class AgentMonitor {
       source: 'Antigravity',
       state: s.state,
       task: s.task,
+        taskDetail: s.taskDetail,
       at: s.at,
       ...(s.inFlight ? { inFlight: true } : {}),
       ...(s.isQuestionStep ? { isQuestionStep: true } : {}),
       ...(s.toolFailed ? { toolFailed: true } : {}),
       ...(Number.isFinite(s.stepIdx) ? { stepIdx: s.stepIdx } : {}),
       ...(Number.isSafeInteger(s.questionStepIdx) ? { questionStepIdx: s.questionStepIdx } : {}),
+      ...(Number.isSafeInteger(s.toolStepIdx) ? { toolStepIdx: s.toolStepIdx } : {}),
       ...(s.completion ? { completion: s.completion } : {})
     }));
     best.sessionCount = sessions.length;
@@ -3153,9 +3223,9 @@ class AgentMonitor {
   }
 
   checkAntigravityTranscriptSingle(now, forcedFile = null, forcedMtime = 0) {
-    if (!fs.existsSync(this.paths.antigravity)) return null;
+    if (!forcedFile && !fs.existsSync(this.paths.antigravity)) return null;
     try {
-      const convs = fs.readdirSync(this.paths.antigravity);
+      const convs = forcedFile ? [] : fs.readdirSync(this.paths.antigravity);
       let latestFile = forcedFile;
       let latestMtime = forcedMtime;
       if (!forcedFile) for (const conv of convs) {
@@ -3174,15 +3244,17 @@ class AgentMonitor {
       }
 
       // Fast mtime cache with freshness check
-      if (this.cachedAg.file === latestFile && this.cachedAg.mtime === latestMtime) {
+      if (!forcedFile && this.cachedAg.file === latestFile && this.cachedAg.mtime === latestMtime) {
         return refreshDynamicState(this.cachedAg.state, now, this.stallEnabled, this.stallMs);
       }
 
       const lines = this.readTailLines(latestFile, 65536);
+    if (!lines) return undefined;
       let res = null;
       const closedCallIds = new Set();
       let seenLaterStep = false;
       let settledThrough;
+      let failedStep;
       for (let i = lines.length - 1; i >= 0; i--) {
         let entry;
         try { entry = JSON.parse(lines[i]); } catch { continue; }
@@ -3205,6 +3277,7 @@ class AgentMonitor {
           for (const tr of entry.tool_responses) {
             if (tr?.call_id) closedCallIds.add(tr.call_id);
             if (tr?.id) closedCallIds.add(tr.id);
+            if (tr?.tool_call_id) closedCallIds.add(tr.tool_call_id);
           }
         }
 
@@ -3221,7 +3294,7 @@ class AgentMonitor {
 
         if (type === 'PLANNER_RESPONSE') {
           if (toolCalls.length > 0) {
-            const openToolCalls = seenLaterStep ? [] : toolCalls.filter(tc => {
+            const openToolCalls = seenLaterStep && !closedCallIds.size ? [] : toolCalls.filter(tc => {
               const id = tc?.id || tc?.call_id || tc?.tool_call_id;
               if (id && closedCallIds.has(id)) return false;
               const tcStatus = String(tc?.status || '').toUpperCase();
@@ -3262,6 +3335,7 @@ class AgentMonitor {
                 at: latestMtime,
                 startedAt: latestMtime,
                 stepIdx: entry.step_index ?? -1,
+                toolStepIdx: Number.isInteger(entry.step_index) ? entry.step_index + toolCalls.indexOf(firstTool) + 1 : undefined,
                 inFlight: true
               };
               break;
@@ -3271,6 +3345,7 @@ class AgentMonitor {
           if (status === 'DONE') {
             if (now - latestMtime < TERMINAL_HOLD_MS) {
               const entryTs = (entry.timestamp && Date.parse(entry.timestamp)) || latestMtime;
+            if (now - entryTs >= TERMINAL_HOLD_MS) break;
               let turnAnchor = String(entry.step_index ?? i);
               let turnStartedAtMs = 0;
               for (let k = i; k >= 0; k--) {
@@ -3290,7 +3365,7 @@ class AgentMonitor {
                 state: 'success',
                 task: '回答生成完成',
                 taskDetail: null,
-                at: latestMtime,
+                at: entryTs,
                 ...(Number.isFinite(entry.step_index) ? { stepIdx: entry.step_index } : {}),
                 completion: hasTools
                   ? makeCompletion({
@@ -3308,7 +3383,7 @@ class AgentMonitor {
                       outcome: 'completed',
                       strictTurnEnd: false,
                       eligibleForAntigravityFinalReply: true,
-                      eventAt: entryTs,
+                      eventAt: Date.parse(entry.timestamp || entry.created_at),
                       turnStartedAtMs
                     })
               };
@@ -3326,14 +3401,17 @@ class AgentMonitor {
         }
 
         if (type === 'ERROR_MESSAGE') {
+          if (Number.isInteger(entry.step_index) && (Date.parse(entry.timestamp) || latestMtime) <= now + 2000) failedStep = entry.step_index;
           if (now - latestMtime < TERMINAL_HOLD_MS) {
             const errTs = (entry.timestamp && Date.parse(entry.timestamp)) || latestMtime;
+            if (now - errTs >= TERMINAL_HOLD_MS || errTs > now + 2000) break;
             res = {
               source: 'Antigravity',
               state: 'error',
               task: truncate(entry.content || '执行遇到了问题'),
               taskDetail: finalizeTaskDetail(entry.content),
-              at: latestMtime,
+              at: errTs,
+              stepIdx: entry.step_index ?? -1,
               completion: makeCompletion({
                 source: 'Antigravity',
                 turnId: `tx-err:${entry.step_index ?? i}`,
@@ -3349,13 +3427,28 @@ class AgentMonitor {
 
         if (type === 'GENERIC') {
           const nextTask = '正在分析执行结果并构思下一步…';
+        if (closedCallIds.size) {
+          let matched = false;
+          for (let j = i-1; j >= 0; j--) {
+            let plan;
+            try { plan = JSON.parse(lines[j]); } catch { continue; }
+            if (plan.type === 'USER_INPUT') break;
+            if (plan.type !== 'PLANNER_RESPONSE' || !plan.tool_calls?.length) continue;
+            matched = plan.tool_calls.some(tc => isAntigravityQuestionTool(tc.name) && !closedCallIds.has(tc.id || tc.call_id || tc.tool_call_id) && !tc.output && !tc.result && !['DONE','ERROR','COMPLETED'].includes(tc.status));
+            break;
+          }
+          if (matched) continue;
+        }
           if (genericStatus === 'ERROR') {
+            const errAt = Date.parse(entry.timestamp || entry.created_at) || latestMtime;
+            if (Number.isInteger(entry.step_index) && errAt <= now + 2000) failedStep = entry.step_index;
+            if (now - errAt >= TERMINAL_HOLD_MS || errAt > now + 2000) break;
             res = {
               source: 'Antigravity',
               state: 'error',
               task: '工具执行出错',
               taskDetail: finalizeTaskDetail(entry.content),
-              at: latestMtime,
+              at: errAt,
               stepIdx: entry.step_index ?? -1,
               toolFailed: true,
               nextState: { state: 'thinking', task: '正在构思下一步…', taskDetail: null }
@@ -3363,16 +3456,17 @@ class AgentMonitor {
             break;
           }
           if (now - latestMtime < TERMINAL_HOLD_MS) {
-            for (let j = i - 1; j >= Math.max(0, i - 5); j--) {
+            for (let j = i - 1; j >= Math.max(0, i - 32); j--) {
               try {
                 const prev = JSON.parse(lines[j]);
                 if (prev.type === 'PLANNER_RESPONSE' && prev.tool_calls?.length > 0) {
-                  const s = cleanSummary(prev.tool_calls[0].args?.toolSummary || prev.tool_calls[0].toolSummary || prev.tool_calls[0].name);
+                  const doneCall = prev.tool_calls.find(tc=>closedCallIds.has(tc.id || tc.call_id || tc.tool_call_id)) || prev.tool_calls[0];
+              const s = cleanSummary(doneCall.args?.toolSummary || doneCall.toolSummary || doneCall.name);
                   res = {
                     source: 'Antigravity',
                     state: 'result',
                     task: s ? `已完成: ${s}` : '步骤执行完毕，继续下一步',
-                    taskDetail: extractTranscriptToolDetail(prev.tool_calls[0]),
+                    taskDetail: extractTranscriptToolDetail(doneCall),
                     nextState: { state: 'thinking', task: nextTask, taskDetail: null },
                     at: latestMtime
                   };
@@ -3402,15 +3496,19 @@ class AgentMonitor {
           break;
         }
 
-        seenLaterStep = true;
+        if (Number.isInteger(entry.step_index) && !/^(metadata|progress)$/i.test(type)) seenLaterStep = true;
       }
-      this.cachedAg = { file: latestFile, mtime: latestMtime, state: res, settledThrough };
+      this.cachedAg = { file: latestFile, mtime: latestMtime, state: res, settledThrough, failedStep };
       return refreshDynamicState(res, now, this.stallEnabled, this.stallMs);
-    } catch {}
+    } catch { return undefined; }
     return null;
   }
 
   checkDsh(now) {
+    if (!this.isolated && this.paths.dshDirs === this.autoDirs && (!this.nextDiscovery || now >= this.nextDiscovery)) {
+      this.paths.dshDirs = this.autoDirs = resolveDshDirs();
+      this.nextDiscovery = now + 10000;
+    }
     const dshDirs = this.paths.dshDirs || resolveDshDirs();
     if (now < this.lastDshSessionScan || now - this.lastDshSessionScan >= 2000 || this.dshSessionCandidates === null) {
       this.lastDshSessionScan = now;
@@ -3424,7 +3522,8 @@ class AgentMonitor {
             try {
               const st = fs.statSync(fp);
               const cached = this.dshStateCache.get(fp);
-              const log = this.resolveDshSessionLog(fp);
+              const stamp = [st.dev,st.ino,st.ctimeMs,st.size].join("|");
+              const log = this.resolveDshSessionLog(fp, now, st.mtimeMs);
               const activeSince = Math.max(st.mtimeMs, log?.mtimeMs || 0);
               let coldCalls;
               if (now - activeSince >= DSH_APPROVAL_TIMEOUT_MS && cached?.state?.state !== 'approval') {
@@ -3433,12 +3532,17 @@ class AgentMonitor {
                 coldCalls = dshPendingCalls(JSON.parse(fs.readFileSync(fp, 'utf8')).record?.rows);
                 if (!coldCalls.length) continue;
               }
-              const journal = this.readDshLogState(fp, previousJournals.get(fp) ?? cached?.journal, log, now);
+              const journal = log === undefined || (!log && cached?.mtime === st.mtimeMs && cached.stamp === stamp) ? (cached?.journal || null) : this.readDshLogState(fp, previousJournals.get(fp) ?? cached?.journal, log, now);
               if (coldCalls && !journal?.approvals.some(approval => coldCalls.some(call => call.id === approval.callId))) continue;
-              candidates.push({ file: fp, mtime: st.mtimeMs, journal });
-            } catch {}
+              candidates.push({ file: fp, stamp, mtime: st.mtimeMs, journal });
+            } catch (err) {
+              const prior = this.dshSessionCandidates?.find(c=>c.file === fp);
+              if (prior && err.code !== 'ENOENT') candidates.push(prior);
+            }
           }
-        } catch {}
+        } catch (err) {
+          if (err.code !== 'ENOENT') candidates.push(...(this.dshSessionCandidates || []).filter(c=>path.dirname(c.file) === dshDir));
+        }
       }
       this.dshSessionCandidates = candidates;
     }
@@ -3457,9 +3561,11 @@ class AgentMonitor {
       if (now - activityAt >= ageLimit && !approval && !approvalChanged) continue;
       let rawState = cachedState;
       const needsLogRecheck = this.isPendingDshStepBoundary(cachedState, candidate.mtime, now);
-      if (!cached || cached.mtime !== candidate.mtime || cached.journal !== candidate.journal || needsLogRecheck || approvalChanged) {
+      if (!cached || cached.stamp !== candidate.stamp || cached.recheckAt <= now || cached.mtime !== candidate.mtime || cached.journal !== candidate.journal || needsLogRecheck || approvalChanged) {
         rawState = this.checkDshSingle(now, candidate.file, candidate.mtime, candidate.journal);
-        this.dshStateCache.set(candidate.file, { mtime: candidate.mtime, journal: candidate.journal, state: rawState, approval });
+        if (rawState === undefined) rawState = cachedState;
+        else
+        this.dshStateCache.set(candidate.file, { stamp:candidate.stamp, recheckAt:(candidate.journal?.question?.at || 0) > now + DSH_APPROVAL_FUTURE_TOLERANCE_MS ? candidate.journal.question.at - DSH_APPROVAL_FUTURE_TOLERANCE_MS : Infinity, mtime: candidate.mtime, journal: candidate.journal, state: rawState, approval });
       }
       const state = refreshDynamicState(rawState, now, this.stallEnabled, this.stallMs);
       if (state && isStateFresh(state, now)) {
@@ -3467,10 +3573,10 @@ class AgentMonitor {
         sessions.push(finalizeSessionCompletion({ ...state, sessionId: rawId, rawId }, 'DSH', rawId));
       }
     }
-    if (this.dshStateCache.size > 128) this.dshStateCache.clear();
+    while (this.dshStateCache.size > 4096) this.dshStateCache.delete(this.dshStateCache.keys().next().value);
     if (!sessions.length) return null;
     let best = null;
-    for (const session of sessions) best = this.selectBest(best, session, now);
+    best = this.selectGroup(sessions,now);
     if (!best) return null;
     best.rawId = best.rawId || best.sessionId;
     best = finalizeSessionCompletion(best, 'DSH', best.rawId);
@@ -3499,7 +3605,7 @@ class AgentMonitor {
     );
   }
 
-  resolveDshSessionLog(projSessionFile) {
+  resolveDshSessionLog(projSessionFile, now = Date.now(), projectionTime = 0) {
     if (!projSessionFile) return null;
     const sessDir = path.dirname(projSessionFile);
     const projCacheDir = path.dirname(sessDir);
@@ -3513,9 +3619,11 @@ class AgentMonitor {
     }
     const sessionsRoot = path.join(path.dirname(storagesDir), 'sessions');
     const sessionId = path.basename(projSessionFile, '.json');
+    const cachedDir = this.dshLogDirCache.get(projSessionFile);
+    if (cachedDir?.retryAt > now && cachedDir.projectionTime === projectionTime) return null;
     if (!sessionId || !fs.existsSync(sessionsRoot)) return null;
 
-    let targetDir = this.dshLogDirCache.get(projSessionFile);
+    let targetDir = typeof cachedDir === 'string' ? cachedDir : null;
     if (!targetDir || !fs.existsSync(targetDir)) {
       targetDir = null;
       try {
@@ -3526,13 +3634,17 @@ class AgentMonitor {
               targetDir = candidateDir;
               break;
             }
-          } catch {}
+          } catch (err) { if (err.code !== 'ENOENT') return undefined; }
         }
       } catch {
+        return undefined;
+      }
+
+    while (this.dshLogDirCache.size > 4096) this.dshLogDirCache.delete(this.dshLogDirCache.keys().next().value);
+      if (!targetDir) {
+        this.dshLogDirCache.set(projSessionFile,{retryAt:now+(now-projectionTime < 300000 ? 2000 : 5000),projectionTime});
         return null;
       }
-      if (!targetDir) return null;
-      if (this.dshLogDirCache.size > 256) this.dshLogDirCache.clear();
       this.dshLogDirCache.set(projSessionFile, targetDir);
     }
 
@@ -3548,7 +3660,7 @@ class AgentMonitor {
         const isRaw = !m[2];
         const fp = path.join(targetDir, fn);
         let stat;
-        try { stat = fs.statSync(fp); } catch { continue; }
+        try { stat = fs.statSync(fp); } catch (e) { return undefined; }
         const mtimeMs = stat.mtimeMs;
         if (
           ver > bestVer
@@ -3564,7 +3676,7 @@ class AgentMonitor {
         }
       }
     } catch {
-      return null;
+      return undefined;
     }
     return bestFile;
   }
@@ -3599,7 +3711,22 @@ class AgentMonitor {
         if (!tail) return previous || null;
         ({ decoded, zstdOffset } = tail);
       } else {
-        decoded = fs.readFileSync(resolved.file);
+        const size = resolved.size;
+        let length = Math.min(size, 131072);
+        const fd = fs.openSync(resolved.file,'r');
+        try {
+          let end = size;
+          const chunks = [];
+          while (end > 0) {
+            const chunk = Buffer.allocUnsafe(length);
+            if (fs.readSync(fd,chunk,0,length,end-length) !== length) return previous || null;
+            chunks.push(chunk);
+            end -= length;
+            if (!end || hasCompleteDshTurnStart(chunk)) break;
+            length = Math.min(end,length*2);
+          }
+          decoded = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks.reverse());
+        } finally { fs.closeSync(fd); }
       }
     } catch {
       // A compressed snapshot may still be in the middle of a write. Retry on the next scan.
@@ -3607,7 +3734,7 @@ class AgentMonitor {
     }
     const journal = { ...resolved, zstdOffset, lastTime: 0, lastSeq: 0, turnNum: 0, approvals: [],
       hadApproval: false, blockedAt: 0, unattributedAt: 0, hasQuestionCall: false, question: null,
-      resumedCalls: new Map(), nonRunningCalls: new Set(), outcome: null };
+      toolNames: new Map(), resumedCalls: new Map(), nonRunningCalls: new Set(), outcome: null };
     const decisions = new Map();
     const results = new Set();
     let pastStep = false;
@@ -3617,8 +3744,8 @@ class AgentMonitor {
       const start = decoded.lastIndexOf(10, end - 1) + 1;
       const line = decoded.toString('utf8', start, end);
       end = start - 1;
-      if (!/"(?:turn\/(?:start|end)|step\/(?:start|end)|approval\/(?:asked|decided)|tool\/result)"/.test(line)
-        && !(line.includes('"tool/call"') && line.includes('"ask_user_question"'))) continue;
+      if (!/"(?:turn\/(?:start|end)|step\/(?:start|end)|approval\/(?:asked|decided)|tool\/(?:call|result))"/.test(line)) continue;
+
       let event;
       try { event = JSON.parse(line); } catch { continue; }
       const data = event?.data;
@@ -3631,6 +3758,7 @@ class AgentMonitor {
       journal.lastSeq = Math.max(journal.lastSeq, Number(event.seq) || 0);
       if (event.type === 'turn/start') {
         journal.turnNum = Number(data.turn) || 0;
+      journal.startSeq = Number(event.seq) || 0;
         if (journal.outcome && journal.outcome.turnNum === journal.turnNum) {
           journal.outcome.startSeq = event.seq;
           journal.outcome.turnStartedAtMs = at;
@@ -3654,15 +3782,19 @@ class AgentMonitor {
         decisions.set(data.id, { at: decisionAt, outcome: data.outcome });
         journal.lastTime = Math.max(journal.lastTime, decisionAt);
       } else if (event.type === 'tool/result') {
-        results.add(data.message?.toolCallId || data.callId);
+        const callId = data.message?.toolCallId || data.callId;
+        if (callId) { results.add(callId); journal.nonRunningCalls.add(callId); }
+      } else if (event.type === 'tool/call' && data.callId && data.name !== 'ask_user_question') {
+        if (data.name && !pastStep) journal.toolNames.set(data.callId, data.name);
+        if (!pastStep && at && !results.has(data.callId) && !journal.nonRunningCalls.has(data.callId) && !journal.resumedCalls.has(data.callId)) journal.resumedCalls.set(data.callId,at);
       } else if (event.type === 'tool/call' && data.name === 'ask_user_question' && data.callId) {
         // A question may remain in pendingCalls after its answer while the projection catches up.
         journal.nonRunningCalls.add(data.callId);
+        journal.hasQuestionCall = true;
         if (!pastStep) {
-          journal.hasQuestionCall = true;
           if (!journal.question && !results.has(data.callId)) {
             const args = tryParseJsonObject(data.arguments);
-            journal.question = { at, questions: Array.isArray(args?.questions) ? args.questions : [] };
+            journal.question = { at:rawAt, id:data.callId, questions: Array.isArray(args?.questions) ? args.questions : [] };
           }
         }
       } else if (event.type === 'approval/asked' && data.id) {
@@ -3689,6 +3821,10 @@ class AgentMonitor {
           });
         }
       }
+    }
+    if (journal.outcome && journal.outcome.turnNum === journal.turnNum) {
+      journal.approvals = [];
+      journal.question = null;
     }
     return journal;
   }
@@ -3742,6 +3878,7 @@ class AgentMonitor {
       && this.cachedDsh.file === latestFile
       && this.cachedDsh.mtime === latestMtime
       && this.cachedDshJournal === journal
+        && !(journal?.question && journal.question.at <= now + DSH_APPROVAL_FUTURE_TOLERANCE_MS && this.cachedDsh.state?.state !== 'waiting')
       && (this.cachedDsh.approval ?? null) === findFreshDshApproval(journal, now)
       && !this.isPendingDshStepBoundary(this.cachedDsh.state, latestMtime, now)
     ) {
@@ -3762,14 +3899,20 @@ class AgentMonitor {
       let defaultTask = truncate(rawTitle);
       let rawTurnPrompt = '';
       const turns = rows.turnOutline?.val?.turns;
-      const dshLastTurn = Number.isFinite(Number(turnBoundary?.lastTurn)) && Number(turnBoundary.lastTurn) > 0
+      let dshLastTurn = Number.isFinite(Number(turnBoundary?.lastTurn)) && Number(turnBoundary.lastTurn) > 0
         ? Number(turnBoundary.lastTurn)
         : 0;
-      const dshTurnId = dshLastTurn > 0 ? `dsh-turn:${dshLastTurn}` : '';
+      let dshTurnId = dshLastTurn > 0 ? `dsh-turn:${dshLastTurn}` : '';
       // The journal and the projection are persisted independently.
       if ((journal?.turnNum && journal.turnNum < dshLastTurn)
         || (journal && journal.lastSeq < Number(turnBoundary?.openTurnStartSeq || 0))
         || (journal && journal.lastSeq < Number(turnBoundary?.lastStepBoundary?.seq || 0))) journal = null;
+      const newerTurn = journal && (dshLastTurn ? journal.turnNum > dshLastTurn :
+        journal.startSeq > Number(turnBoundary?.openTurnStartSeq || 0));
+      if (newerTurn) {
+        dshLastTurn = journal.turnNum;
+        dshTurnId = 'dsh-turn:' + dshLastTurn;
+      }
       if (Array.isArray(turns) && turns.length > 0) {
         rawTurnPrompt = String(turns[turns.length - 1].prompt || '').trim();
         if (!defaultTask) defaultTask = truncate(rawTurnPrompt);
@@ -3806,7 +3949,7 @@ class AgentMonitor {
       const approval = findFreshDshApproval(journal, now);
       if (approval) {
         const tool = cleanSummary(String(approval.toolName || '工具'));
-        const res = { source: 'DSH', state: 'approval', task: truncate(`请求批准：${tool}`),
+        const res = { source: 'DSH', state: 'approval', questionId: approval.id, task: truncate(`请求批准：${tool}`),
           taskDetail: buildDshContextDetail([approval.reason || tool]),
           at: approval.at,
           ...(journal.turnNum ? { turnId: `dsh-turn:${journal.turnNum}` } : {}) };
@@ -3815,19 +3958,22 @@ class AgentMonitor {
       }
       const lastPendingApproval = journal?.approvals[0];
       const journalOutcome = journal?.outcome;
-      const turnEnded = journalOutcome && (!dshLastTurn || journal.turnNum === dshLastTurn)
-        && (journal.hadApproval || journalOutcome.reasonKind === 'interrupted');
-      const activityAt = lastPendingApproval ? (journal.lastTime || latestMtime)
-        : (journal?.hadApproval || turnEnded ? Math.max(latestMtime, journal.lastTime) : latestMtime);
-      const projectedQuestions = userQuestions?.questions?.active;
-      const question = journal?.question;
-      if (!turnEnded && (question || (!journal?.hasQuestionCall && projectedQuestions?.length > 0))) {
+      const turnEnded = journalOutcome && (!dshLastTurn || journalOutcome.turnNum === dshLastTurn);
+
+      const activityAt = turnEnded ? journalOutcome.endTimeMs || latestMtime : Math.max(latestMtime,journal?.lastTime || 0);
+      const active = userQuestions?.questions?.active;
+      const projectedQuestions = !newerTurn && Array.isArray(active) ? active.filter(q => {
+        const id = q?.callId || q?.id;
+        return id ? !journal?.nonRunningCalls.has(id) : !journal?.hasQuestionCall;
+      }) : [];
+      const question = journal?.question?.at > 0 && journal.question.at <= now + DSH_APPROVAL_FUTURE_TOLERANCE_MS ? journal.question : null;
+      if (!turnEnded && (question || projectedQuestions.length)) {
         const qTexts = (question?.questions || projectedQuestions)
           .map(q => formatDetailFieldValue(q?.question || q?.prompt || q?.text || q?.title || q?.header))
           .filter(Boolean);
         const res = {
           source: 'DSH',
-          state: 'waiting',
+          state: 'waiting', questionId: question?.id || projectedQuestions[0]?.callId || projectedQuestions[0]?.id,
           task: todoTask || defaultTask || '等待主人答复选择题',
           taskDetail: buildDshContextDetail(qTexts),
           at: question?.at || latestMtime
@@ -3837,7 +3983,7 @@ class AgentMonitor {
       }
 
       // Check pendingCalls (Issue 2: filter out raw call_ IDs)
-      const calls = dshPendingCalls(rows).filter(call => !journal?.nonRunningCalls.has(call.id)
+      const calls = (newerTurn ? [] : dshPendingCalls(rows)).filter(call => !journal?.nonRunningCalls.has(call.id)
         && (!journal?.unattributedAt || dshCallTime(call.value) > journal.unattributedAt));
       if (journal && journal.lastTime >= latestMtime) {
         for (const [id, at] of journal.resumedCalls) {
@@ -3845,8 +3991,10 @@ class AgentMonitor {
         }
       }
       if (calls.length && !turnEnded) {
-        const firstPendingCall = calls[0].value;
-        const toolName = firstPendingCall?.name || firstPendingCall?.toolName;
+        const callStart = call => journal?.resumedCalls.get(call.id) || dshCallTime(call.value) || 0;
+        const selected = calls.reduce((a,b) => callStart(b) > callStart(a) ? b : a);
+        const firstPendingCall = selected.value;
+        const toolName = firstPendingCall?.name || firstPendingCall?.toolName || journal?.toolNames?.get(selected.id);
         const validToolName = (toolName && !/^call_/i.test(toolName)) ? cleanSummary(toolName) : null;
         const cleanRawToolName = (toolName && !/^call_/i.test(String(toolName).trim())) ? String(toolName).trim() : '';
         const callObj = (firstPendingCall && typeof firstPendingCall === 'object') ? firstPendingCall : {};
@@ -3865,10 +4013,7 @@ class AgentMonitor {
         } else if (cleanRawToolName) {
           callLines.push(cleanRawToolName);
         }
-        const stamps = calls.map(({ id, value }) => {
-          return journal?.resumedCalls.get(id) || dshCallTime(value);
-        }).filter(Number.isFinite);
-        const startedAt = stamps.length ? Math.max(...stamps) : latestMtime;
+        const startedAt = callStart(selected) || latestMtime;
         const ageMs = now - startedAt;
         const stalled = this.stallEnabled && ageMs >= this.stallMs && ageMs < 300000;
         const ageSeconds = Math.floor(ageMs / 5000) * 5;
@@ -3879,7 +4024,7 @@ class AgentMonitor {
           task: stalled ? `好像卡住了：${baseTask} 已发起 ${ageSeconds} 秒无响应` : baseTask,
           baseTask,
           taskDetail: buildDshContextDetail(callLines),
-          at: latestMtime,
+          at: activityAt,
           startedAt,
           inFlight: true,
           ...(dshTurnId ? { turnId: dshTurnId } : {})
@@ -3888,8 +4033,8 @@ class AgentMonitor {
         return res;
       }
 
-      if (turnBoundary?.openTurnStartSeq != null && !turnEnded) {
-        if (sessionStats?.openStep) {
+      if ((newerTurn || turnBoundary?.openTurnStartSeq != null) && !turnEnded) {
+        if (!newerTurn && sessionStats?.openStep) {
           const requestAt = lastPendingApproval?.at || 0;
           const blockedAt = Math.max(journal?.blockedAt || 0,
             requestAt <= now + DSH_APPROVAL_FUTURE_TOLERANCE_MS ? requestAt : activityAt);
@@ -3928,7 +4073,7 @@ class AgentMonitor {
             const resolvedTurnId = turnNum > 0
               ? `dsh-turn:${turnNum}`
               : `dsh-turn:s${logOutcome.startSeq ?? logOutcome.endSeq ?? latestMtime}`;
-            const eventAt = Math.max(Number(logOutcome.endTimeMs) || 0, latestMtime);
+            const eventAt = Number(logOutcome.endTimeMs) || latestMtime;
             const turnStartedAtMs = logOutcome.turnStartedAtMs || 0;
             const outcomeMap = {
               completed: { state: 'success', task: finalTask || '会话已执行完成', outcome: 'completed', kind: 'dsh_turn_end', detailExtra: [] },
@@ -3957,7 +4102,7 @@ class AgentMonitor {
                   kind: mapped.kind,
                   outcome: mapped.outcome,
                   strictTurnEnd: true,
-                  eventAt,
+                  eventAt: logOutcome.endTimeMs,
                   turnStartedAtMs
                 })
               };
@@ -3990,7 +4135,7 @@ class AgentMonitor {
       // If no active questions, calls, open turns, or recent end, session is idle
       this.cachedDsh = { file: latestFile, mtime: latestMtime, state: null };
       return null;
-    } catch {}
+    } catch { return undefined; }
     return null;
   }
 
@@ -4031,7 +4176,7 @@ class AgentMonitor {
   codexPendingState(pending, now) {
     if (!pending) return null;
     this.pruneCodexPending(pending, now);
-    const latest = [...pending.values()].filter(p => p.accepted).sort((a, b) => b.at - a.at)[0];
+    const latest = [...pending].map(([questionId,p])=>({...p,questionId})).filter(p => p.accepted).sort((a, b) => b.at - a.at)[0];
     if (!latest) return null;
     if (latest.kind === 'approval') {
       let task = '等待主人确认权限';
@@ -4042,6 +4187,7 @@ class AgentMonitor {
       }
       return {
         source: 'Codex', state: 'approval',
+        questionId: latest.questionId,
         task,
         taskDetail: latest.detail ?? null,
         kind: 'approval',
@@ -4051,6 +4197,7 @@ class AgentMonitor {
     if (latest.kind === 'handoff') {
       return {
         source: 'Codex', state: 'waiting',
+        questionId: latest.callId || latest.questionId,
         task: '等待主人接管浏览器验证',
         taskDetail: latest.detail ?? null,
         kind: 'handoff',
@@ -4059,6 +4206,7 @@ class AgentMonitor {
     }
     return {
       source: 'Codex', state: 'waiting',
+        questionId: latest.questionId,
       task: '等待主人回答问题',
       taskDetail: latest.detail ?? null,
       kind: 'question',
@@ -4068,20 +4216,36 @@ class AgentMonitor {
 
   scanCodexAsyncPrompts(file, size, mtime, now = Date.now()) {
     let item = this.codexAsyncCache.get(file);
-    if (!item) {
-      item = { offset: 0, remainder: Buffer.alloc(0), pending: new Map(), guardianReviewer: false };
-      this.codexAsyncCache.set(file, item);
-    }
+    let identity;
+    try {
+      const st = fs.statSync(file);
+      identity = [st.dev,st.ino,st.birthtimeMs].join('|');
+      if (item && (item.identity !== identity || (item.offset === size && item.ctime !== st.ctimeMs))) item = null;
+      if (item && size > item.offset && item.prefix && item.ctime !== st.ctimeMs) {
+        const fd = fs.openSync(file, 'r');
+        try {
+          const prefix = Buffer.alloc(item.prefix.length);
+          fs.readSync(fd,prefix,0,prefix.length,0);
+          if (!prefix.equals(item.prefix)) item = null;
+        } finally { fs.closeSync(fd); }
+      }
+      if (item) item.ctime = st.ctimeMs;
+      else item = {identity,ctime:st.ctimeMs,offset:0,remainder:Buffer.alloc(0),pending:new Map(),guardianReviewer:false};
+      this.codexAsyncCache.set(file,item);
+    } catch { return null; }
+
     if (size < item.offset) {
       item.offset = 0;
       item.remainder = Buffer.alloc(0);
       item.pending.clear();
       item.guardianReviewer = false;
+      item.turn = null; item.prefix = null;
     }
 
     let fd = null;
     try {
       fd = fs.openSync(file, 'r');
+      if (!item.prefix && size) { item.prefix = Buffer.alloc(Math.min(size,512)); fs.readSync(fd,item.prefix,0,item.prefix.length,0); }
       while (item.offset < size) {
         const chunk = Buffer.alloc(Math.min(262144, size - item.offset));
         const count = fs.readSync(fd, chunk, 0, chunk.length, item.offset);
@@ -4101,6 +4265,7 @@ class AgentMonitor {
               !lineBytes.includes('send_user_message_question_reply') &&
               !lineBytes.includes('mcp__cua_repl') &&
               !lineBytes.includes('approvals_reviewer') &&
+                !['task_started','turn_started','turn_aborted','turn_complete','task_complete'].some(k=>lineBytes.includes(k)) &&
               !(handoffCallId && lineBytes.includes(handoffCallId)) &&
               !(hasHandoff && (
                 lineBytes.includes('"role":"user"') ||
@@ -4127,6 +4292,15 @@ class AgentMonitor {
           if (entry.type === 'event_msg') {
             const evKind = String(entry.payload?.type || '').toLowerCase();
             const evTs = Date.parse(entry.timestamp) || mtime;
+            const tid = entry.payload.turn_id || entry.payload.task_id || entry.turn_id;
+            if (['task_started','turn_started'].includes(evKind)) item.turn = tid || evTs;
+            if (['turn_aborted','task_complete','turn_complete'].includes(evKind)) {
+              for (const [id,p] of item.pending) {
+                if (id !== 'handoff' && (!tid || !p.turn || p.turn === tid) && evTs >= p.at &&
+                    (evKind === 'turn_aborted' || p.kind === 'approval' || !p.accepted)) item.pending.delete(id);
+              }
+              if (tid && item.turn && tid !== item.turn) continue;
+            }
             if (evKind === 'task_started' || evKind === 'turn_started' || evKind === 'turn_aborted') {
               const h = item.pending.get('handoff');
               if (h && evTs >= h.at) item.pending.delete('handoff');
@@ -4154,6 +4328,7 @@ class AgentMonitor {
                 detail = extractCodexToolDetail({ name, arguments: args });
               } catch {}
               item.pending.set(payload.call_id, {
+              turn: payload.turn_id || entry.turn_id || item.turn,
                 at: Date.parse(entry.timestamp) || mtime, accepted: false,
                 kind: 'question', questionCount, answered: [], detail
               });
@@ -4167,6 +4342,7 @@ class AgentMonitor {
                 !/\btools\.request_permissions\s*\(/.test(String(payload.input || ''))
               );
               item.pending.set(payload.call_id, {
+              turn: payload.turn_id || entry.turn_id || item.turn,
                 at: Date.parse(entry.timestamp) || mtime, accepted: true,
                 kind: 'approval', guardianReview, questionCount: 1, answered: [],
                 detail: extractCodexToolDetail(payload)
@@ -4186,6 +4362,7 @@ class AgentMonitor {
               } else if (CUA_ELICIT_APIS.some(re => re.test(code))) {
                 if (item.pending.has('handoff')) item.pending.delete('handoff');
                 item.pending.set(payload.call_id, {
+              turn: payload.turn_id || entry.turn_id || item.turn,
                   at: Date.parse(entry.timestamp) || mtime,
                   accepted: true,
                   kind: 'approval',
@@ -4269,9 +4446,9 @@ class AgentMonitor {
     return this.codexPendingState(item.pending, now);
   }
 
-  isGuardianRollout(file, size, mtime) {
+  isGuardianRollout(file, size, mtime, stamp) {
     const cached = this.codexSubagentCache.get(file);
-    if (cached && cached.size === size && cached.mtime === mtime) return cached.guardian;
+    if (cached && cached.stamp === stamp && cached.size === size && cached.mtime === mtime) return cached.guardian;
 
     let guardian = false;
     let fd = null;
@@ -4320,14 +4497,15 @@ class AgentMonitor {
     } catch {} finally {
       if (fd !== null) try { fs.closeSync(fd); } catch {}
     }
-    this.codexSubagentCache.set(file, { size, mtime, guardian });
+    this.codexSubagentCache.set(file, { stamp, size, mtime, guardian });
     return guardian;
   }
 
   // AP06: 最终候选窗口保留显式传入的较大窗口（如离线额度回退的七天），
   // 未知 / handoff 候选保留 15 分钟窗口，其余等待 / 在飞候选保留 300 秒规则；普通工作扫描仍为 180 秒。
   codexCandidateWindow(c, maxAgeMs) {
-    const cachedState = this.codexStateCache.get(c.file)?.state;
+    const cached = this.codexStateCache.get(c.file);
+    const cachedState = cached?.stamp === c.stamp ? cached?.state : undefined;
     const hasHandoff = cachedState?.kind === 'handoff' || this.codexAsyncCache.get(c.file)?.pending?.has('handoff');
     const stateWindow = (cachedState === undefined || hasHandoff)
       ? HANDOFF_MAX_AGE_MS
@@ -4343,6 +4521,7 @@ class AgentMonitor {
     // Scan every rollout candidate. A session can keep receiving events while
     // its filename and filesystem mtime remain older than newer sessions.
     // Limiting this to the newest N filenames loses such active sessions.
+    const stamp = st => [st.dev,st.ino,st.birthtimeMs,st.ctimeMs,st.size,st.mtimeMs].join('|');
     if (this.codexRolloutCandidates.length > 0 && now >= this.lastCodexRolloutScan && (now - this.lastCodexRolloutScan) < 5000) {
       const refreshed = [];
       for (const c of this.codexRolloutCandidates) {
@@ -4362,15 +4541,15 @@ class AgentMonitor {
         try {
           const st = fs.statSync(c.file);
           let eventTs = c.eventTs || 0;
-          if (st.size !== c.size) eventTs = this.extractLastEventTimestamp(c.file, st.size) || eventTs;
-          refreshed.push({ ...c, size: st.size, statMtime: st.mtimeMs, mtime: Math.max(st.mtimeMs, eventTs), eventTs });
+          if (stamp(st) !== c.stamp) eventTs = this.extractLastEventTimestamp(c.file, st.size) || 0;
+          refreshed.push({ ...c, stamp: stamp(st), size: st.size, statMtime: st.mtimeMs, mtime: Math.max(st.mtimeMs, eventTs), eventTs });
         } catch {}
       }
       refreshed.sort((a, b) => b.mtime - a.mtime);
       this.codexRolloutCandidates = refreshed;
       return refreshed.filter(c =>
-        (!excludeGuardian || !this.isGuardianRollout(c.file, c.size, c.statMtime ?? c.mtime)) &&
-        (now - c.mtime < this.codexCandidateWindow(c, maxAgeMs))
+        (now - c.mtime < this.codexCandidateWindow(c, maxAgeMs)) &&
+        (!excludeGuardian || !this.isGuardianRollout(c.file, c.size, c.statMtime ?? c.mtime, c.stamp))
       );
     }
     this.lastCodexRolloutScan = now;
@@ -4386,7 +4565,7 @@ class AgentMonitor {
           } else if (ent.isFile() && ent.name.endsWith('.jsonl')) {
             try {
               const st = fs.statSync(full);
-              files.push({ file: full, name: ent.name, statMtime: st.mtimeMs, mtime: st.mtimeMs, size: st.size });
+              files.push({ stamp: stamp(st), file: full, name: ent.name, statMtime: st.mtimeMs, mtime: st.mtimeMs, size: st.size });
             } catch {}
           }
         }
@@ -4399,18 +4578,19 @@ class AgentMonitor {
       return [];
     }
 
+    const previous = new Map(this.codexRolloutCandidates.map(c=>[c.file,c]));
     const candidates = [];
     for (const cand of files) {
-      const eventTs = this.extractLastEventTimestamp(cand.file, cand.size);
+      const eventTs = previous.get(cand.file)?.stamp === cand.stamp ? previous.get(cand.file).eventTs : this.extractLastEventTimestamp(cand.file, cand.size);
       const effTime = Math.max(cand.mtime, eventTs || 0);
-      candidates.push({ file: cand.file, name: cand.name, statMtime: cand.statMtime, mtime: effTime, size: cand.size, eventTs: eventTs || effTime });
+      candidates.push({ stamp:cand.stamp, file: cand.file, name: cand.name, statMtime: cand.statMtime, mtime: effTime, size: cand.size, eventTs: eventTs || effTime });
     }
 
     candidates.sort((a, b) => b.mtime - a.mtime);
     this.codexRolloutCandidates = candidates;
     const freshCandidates = candidates.filter(c =>
-      (!excludeGuardian || !this.isGuardianRollout(c.file, c.size, c.statMtime ?? c.mtime)) &&
-      (now - c.mtime < this.codexCandidateWindow(c, maxAgeMs))
+      (now - c.mtime < this.codexCandidateWindow(c, maxAgeMs)) &&
+      (!excludeGuardian || !this.isGuardianRollout(c.file, c.size, c.statMtime ?? c.mtime, c.stamp))
     );
     return freshCandidates;
   }
@@ -4421,8 +4601,11 @@ class AgentMonitor {
 
   parseCodexFile(candidate, now) {
     const { file: latestFile, mtime: latestMtime, size: latestSize } = candidate;
+    if (!candidate.stamp) {
+      try { const st = fs.statSync(latestFile); candidate = {...candidate,stamp:[st.ino,st.ctimeMs,st.size].join('|')}; } catch { return null; }
+    }
     const cached = this.codexStateCache.get(latestFile);
-    if (cached && cached.mtime === latestMtime && cached.size === latestSize) {
+    if (cached && cached.stamp === candidate.stamp && cached.mtime === latestMtime && cached.size === latestSize) {
       if (!cached.state?.fromPending) {
         return refreshDynamicState(cached.state, now, this.stallEnabled, this.stallMs);
       }
@@ -4430,7 +4613,7 @@ class AgentMonitor {
       // 全部过期后不直接返回空，而是落入下方普通日志解析（文件未变化也要生效）。
       const stillPending = this.codexPendingState(this.codexAsyncCache.get(latestFile)?.pending, now);
       if (stillPending) {
-        this.codexStateCache.set(latestFile, { mtime: latestMtime, size: latestSize, state: stillPending });
+        this.codexStateCache.set(latestFile, { stamp:candidate.stamp, mtime: latestMtime, size: latestSize, state: stillPending });
         return stillPending;
       }
     }
@@ -4438,16 +4621,17 @@ class AgentMonitor {
     try {
       const pendingQuestion = this.scanCodexAsyncPrompts(latestFile, latestSize, latestMtime, now);
       if (pendingQuestion) {
-        this.codexStateCache.set(latestFile, { mtime: latestMtime, size: latestSize, state: pendingQuestion });
+        this.codexStateCache.set(latestFile, { stamp:candidate.stamp, mtime: latestMtime, size: latestSize, state: pendingQuestion });
         return pendingQuestion;
       }
       const lines = this.readTailLines(latestFile, 131072);
+      if (!lines) return cached?.state || null;
       const turnLifecycle = inspectCodexTurnLifecycle(lines);
       const isSupersededTerminal = (lineIdx, entryTs, anchor) => {
         if (anchor.turnStartedAtMs > 0 && entryTs > 0 && entryTs < anchor.turnStartedAtMs) {
           return true;
         }
-        const openTurn = turnLifecycle.latestOpenTurn;
+        const openTurn = turnLifecycle.latestTurn;
         if (!openTurn) return false;
         if (anchor.explicitTurnId && openTurn.turnId && anchor.explicitTurnId !== openTurn.turnId) {
           return true;
@@ -4468,6 +4652,13 @@ class AgentMonitor {
         try { entry = JSON.parse(lines[i]); } catch { continue; }
         const type = entry.type;
         const payload = entry.payload || {};
+        const lastTurn = turnLifecycle.latestTurn;
+        if (lastTurn && i >= lastTurn.idx) {
+          const tid = payload.turn_id || payload.task_id || entry.turn_id;
+          if (tid && lastTurn.turnId && tid !== lastTurn.turnId) continue;
+          if (i > lastTurn.idx && ['task_started','turn_started'].includes(payload.type)) continue;
+          if (lastTurn.closed && (payload.phase === 'final_answer' || payload.item?.phase === 'final_answer')) continue;
+        }
 
         if (type === 'event_msg') {
           const kind = String(payload.type || '').toLowerCase();
@@ -4478,7 +4669,7 @@ class AgentMonitor {
             if (isSupersededTerminal(i, entryTs, anchor)) {
               continue;
             }
-            if (now - latestMtime < TERMINAL_HOLD_MS) {
+            if (now - entryTs < TERMINAL_HOLD_MS) {
               const { turnId, turnStartedAtMs } = anchor;
               const pStatus = String(payload.status ?? payload.outcome ?? payload.result ?? '').trim().toLowerCase();
               const isAborted = kind === 'turn_aborted'
@@ -4490,14 +4681,14 @@ class AgentMonitor {
                 source: 'Codex',
                 state: isAborted ? 'idle' : (isFailed ? 'error' : 'success'),
                 task: isAborted ? '任务已中止' : (isFailed ? '任务执行失败' : '任务已完成'),
-                at: latestMtime,
+                at: entryTs,
                 completion: makeCompletion({
                   source: 'Codex',
                   turnId,
                   kind,
                   outcome,
                   strictTurnEnd: true,
-                  eventAt: entryTs,
+                  eventAt: parsedEntryTs,
                   turnStartedAtMs
                 })
               };
@@ -4526,7 +4717,7 @@ class AgentMonitor {
               break;
             }
             if (/reasoning|message/.test(iType)) {
-              res = { source: 'Codex', state: 'thinking', task: '正在推敲思路…', taskDetail: null, at: latestMtime };
+              res = { source: 'Codex', state: 'thinking', task: '正在推敲思路…', taskDetail: null, at: Date.parse(entry.timestamp) || latestMtime };
               break;
             }
           }
@@ -4544,14 +4735,14 @@ class AgentMonitor {
                 if (isSupersededTerminal(i, entryTs, anchor)) {
                   continue;
                 }
-                if (now - latestMtime < TERMINAL_HOLD_MS) {
+                if (now - entryTs < TERMINAL_HOLD_MS) {
                   const { turnId, turnStartedAtMs } = anchor;
                   res = {
                     source: 'Codex',
-                    state: 'success',
+                    state: 'success', openTurn: Boolean(turnLifecycle.latestOpenTurn),
                     task: '回复已生成完毕',
                     taskDetail: null,
-                    at: latestMtime,
+                    at: entryTs,
                     completion: makeCompletion({
                       source: 'Codex',
                       turnId,
@@ -4564,7 +4755,7 @@ class AgentMonitor {
                   };
                 }
               } else {
-                res = { source: 'Codex', state: 'thinking', task: '正在汇报进度并继续推进…', taskDetail: null, at: latestMtime };
+                res = { source: 'Codex', state: 'thinking', task: '正在汇报进度并继续推进…', taskDetail: null, at: Date.parse(entry.timestamp) || latestMtime };
               }
               break;
             }
@@ -4612,7 +4803,7 @@ class AgentMonitor {
               state: 'thinking',
               task: '正在深度推理…',
               taskDetail: null,
-              at: latestMtime
+              at: Date.parse(entry.timestamp) || latestMtime
             };
             break;
           }
@@ -4678,7 +4869,7 @@ class AgentMonitor {
                   state: 'working',
                   task: '正在生成回复…',
                   taskDetail: null,
-                  at: latestMtime
+                  at: Date.parse(entry.timestamp) || latestMtime
                 };
                 break;
               }
@@ -4692,14 +4883,14 @@ class AgentMonitor {
                 if (isSupersededTerminal(i, entryTs, anchor)) {
                   continue;
                 }
-                if (now - latestMtime < TERMINAL_HOLD_MS) {
+                if (now - entryTs < TERMINAL_HOLD_MS) {
                   const { turnId, turnStartedAtMs } = anchor;
                   res = {
                     source: 'Codex',
-                    state: 'success',
+                state: 'success', openTurn: Boolean(turnLifecycle.latestOpenTurn),
                     task: '回复已生成完毕',
                     taskDetail: null,
-                    at: latestMtime,
+                    at: entryTs,
                     completion: makeCompletion({
                       source: 'Codex',
                       turnId,
@@ -4718,7 +4909,7 @@ class AgentMonitor {
                 state: 'thinking',
                 task: '正在汇报进度并继续推进…',
                 taskDetail: null,
-                at: latestMtime
+                at: Date.parse(entry.timestamp) || latestMtime
               };
               break;
             }
@@ -4739,15 +4930,28 @@ class AgentMonitor {
         if (turnLifecycle.activeTurnId) res.turnId = turnLifecycle.activeTurnId;
         if (turnLifecycle.activeTurnStartedAtMs > 0) res.turnStartedAtMs = turnLifecycle.activeTurnStartedAtMs;
       }
-      this.codexStateCache.set(latestFile, { mtime: latestMtime, size: latestSize, state: res });
+      this.codexStateCache.set(latestFile, { stamp:candidate.stamp, mtime: latestMtime, size: latestSize, state: res });
       return refreshDynamicState(res, now, this.stallEnabled, this.stallMs);
-    } catch {}
+    } catch { return cached?.state || null; }
     return null;
   }
 
   checkCodex(now) {
     // AP02: 已不在候选窗口内的会话也按原始时间清理过期待答记录，避免旧记录滞留内存
-    for (const item of this.codexAsyncCache.values()) this.pruneCodexPending(item.pending, now);
+    for (const [file,item] of this.codexAsyncCache) {
+      this.pruneCodexPending(item.pending,now);
+      const cached = this.codexStateCache.get(file);
+      if (!item.pending.size && cached && now - cached.mtime >= WAITING_MAX_AGE_MS) {
+        this.codexAsyncCache.delete(file);
+        cached.state = null;
+      }
+    }
+    for (const [file, cached] of this.codexStateCache) {
+      if (now - cached.mtime >= HANDOFF_MAX_AGE_MS && !this.codexAsyncCache.has(file)) {
+        this.codexStateCache.delete(file);
+        this.codexSubagentCache.delete(file);
+      }
+    }
     const candidates = this.findCodexRollouts(now, ACTIVE_MAX_AGE_MS, { excludeGuardian: true });
     if (!candidates.length) return null;
 
@@ -4765,10 +4969,7 @@ class AgentMonitor {
     }
     if (!sessions.length) return null;
 
-    let best = null;
-    for (const session of sessions) {
-      best = this.selectBest(best, session, now);
-    }
+    let best = this.selectGroup(sessions,now);
     if (!best) return null;
 
     best.rawId = best.rawId || best.sessionId;
@@ -4783,6 +4984,7 @@ class AgentMonitor {
       state: s.state,
       task: s.task,
       at: s.at,
+      ...(s.openTurn ? {openTurn:true} : {}),
       ...(s.turnId ? { turnId: s.turnId } : {}),
       ...(s.turnStartedAtMs > 0 ? { turnStartedAtMs: s.turnStartedAtMs } : {}),
       ...(s.completion ? { completion: s.completion } : {})
@@ -4799,9 +5001,9 @@ if (isMain) {
   if (process.argv.includes('--test-scan')) {
     const m = new AgentMonitor({ isProbe: true });
     const now = Date.now();
-    console.log('AG:', JSON.stringify(m.checkAntigravity(now)));
-    console.log('DSH:', JSON.stringify(m.checkDsh(now)));
-    console.log('CODEX:', JSON.stringify(m.checkCodex(now)));
+    console.log('AG:', JSON.stringify(m.checkAntigravity(now)?.state ?? 'idle'));
+    console.log('DSH:', JSON.stringify(m.checkDsh(now)?.state ?? 'idle'));
+    console.log('CODEX:', JSON.stringify(m.checkCodex(now)?.state ?? 'idle'));
     process.exit(0);
   }
 
@@ -4814,40 +5016,36 @@ if (isMain) {
   }
   const monPidPath = path.join(appDir, 'runtime', 'monitor.pid');
 
-  // P0-1: Single-instance guard with strict path & command line validation
-  try {
-    if (fs.existsSync(monPidPath)) {
-      const rawPid = fs.readFileSync(monPidPath, 'utf8').trim();
-      let existingPid = null;
-      let existingPath = null;
-      let existingBaseDir = null;
-      try {
-        const obj = JSON.parse(rawPid);
-        existingPid = obj.pid;
-        existingPath = obj.path;
-        existingBaseDir = obj.baseDir;
-      } catch {
-        existingPid = parseInt(rawPid, 10);
-      }
-      if (existingPid && existingPid !== process.pid) {
-        const myScript = fileURLToPath(import.meta.url);
-        // Strict path & commandline check: only exit if old PID is proven to be THIS directory's monitor
-        if (isSameProjectMonitor(existingPid, myScript)) {
-          writeErrorLog(`Existing verified monitor PID ${existingPid} is already active for this directory. New instance exiting gracefully.`);
-          process.exit(0);
-        } else {
-          writeErrorLog(`Old PID ${existingPid} in monitor.pid does not match this project or is not running. Overwriting with new instance.`);
-        }
-      }
+  // PowerShell may write a BOM. Older versions stored just the numeric PID.
+  function readMonitorPid() {
+    try {
+      const record = JSON.parse(fs.readFileSync(monPidPath, 'utf8').trim());
+      if (record?.pid === process.pid && record.generation && record.generation !== argOf('--generation')) return null;
+      const pid = typeof record === 'number' ? record : record?.pid;
+      return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+    } catch {
+      return null;
     }
-  } catch {}
+  }
+
+  const existingPid = readMonitorPid();
+  if (existingPid && existingPid !== process.pid) {
+    if (isSameProjectMonitor(existingPid, fileURLToPath(import.meta.url))) {
+      writeErrorLog(`Existing verified monitor PID ${existingPid} is already active for this directory. New instance exiting gracefully.`);
+      process.exit(0);
+    }
+    writeErrorLog(`Old PID ${existingPid} in monitor.pid does not match this project or is not running. Overwriting with new instance.`);
+  }
 
   // Observe fatal errors without overriding Node's failure exit code.
   process.on('uncaughtExceptionMonitor', (error, origin) => {
-    writeErrorLog(origin + ': ' + (error?.stack || String(error)));
+    writeErrorLog(origin + ': ' + (error?.name || 'Error'));
   });
   process.once('exit', code => {
-    removeOwnedPid();
+    if (readMonitorPid() === process.pid) {
+      try { fs.unlinkSync(monPidPath); }
+      catch (error) { if (error.code !== 'ENOENT') writeErrorLog('Cannot remove monitor.pid: ' + error?.name); }
+    }
     writeErrorLog('AgentMonitor process exited with code ' + code);
   });
 
@@ -4855,6 +5053,7 @@ if (isMain) {
   try {
     const pidMeta = {
       pid: process.pid,
+      generation: argOf('--generation'),
       parentPid: parentPid,
       path: fileURLToPath(import.meta.url),
       startTime: Date.now(),
@@ -4871,30 +5070,19 @@ if (isMain) {
     const parsed = parseInt(process.argv[stallArgIdx + 1], 10);
     if (!Number.isNaN(parsed) && parsed >= 0) stallSeconds = parsed;
   }
+  const generation = argOf('--generation');
+  let seq = 0;
   const monitor = new AgentMonitor({
     parentPid,
     stallSeconds,
     onChange: data => {
       try {
-        dispatchRuntimeWrite(appDir, data);
+        dispatchRuntimeWrite(appDir, generation ? {...data,generation,seq:++seq} : data);
       } catch (err) {
-        writeErrorLog(`onChange write dispatch failed: ${err?.message || err}`);
+        writeErrorLog(`onChange write dispatch failed: ${err?.name}`);
       }
     }
   });
-
-  function removeOwnedPid() {
-    try {
-      if (fs.existsSync(monPidPath)) {
-        const raw = fs.readFileSync(monPidPath, 'utf8');
-        try {
-          if (JSON.parse(raw).pid === process.pid) fs.unlinkSync(monPidPath);
-        } catch {
-          if (raw.trim() === String(process.pid)) fs.unlinkSync(monPidPath);
-        }
-      }
-    } catch {}
-  }
 
   for (const signal of ['SIGTERM', 'SIGINT']) {
     process.once(signal, () => {
